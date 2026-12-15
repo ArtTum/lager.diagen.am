@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Repositories\StockRepository;
 use App\Repositories\TransferRepository;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class StockService
@@ -23,7 +24,7 @@ class StockService
     {
         $location = (int) $actor->currentLocationId();
         $locations = $this->stock->matrixLocations($location);
-        $products = $this->stock->matrixProductsQuery(trim((string) ($filters['search'] ?? '')))
+        $products = $this->stock->matrixProductsQuery(trim((string) ($filters['search'] ?? '')), $location)
             ->paginate(min(max((int) ($filters['per_page'] ?? 25), 5), 100))->withQueryString();
         $quantities = $this->stock->matrixQuantities($products->getCollection()->modelKeys(), $locations->pluck('id')->map(fn ($id) => (int) $id)->all());
         $rows = $products->getCollection()->map(function ($product) use ($locations, $quantities): array {
@@ -52,9 +53,10 @@ class StockService
 
     public function eachMatrixExportRow(User $actor, string $search, callable $writer): void
     {
-        $locations = $this->stock->matrixLocations((int) $actor->currentLocationId());
+        $location = (int) $actor->currentLocationId();
+        $locations = $this->stock->matrixLocations($location);
         $locationIds = $locations->pluck('id')->map(fn ($id) => (int) $id)->all();
-        $this->stock->matrixProductsQuery(trim($search))->reorder()->chunkById(500, function ($products) use ($locations, $locationIds, $writer): void {
+        $this->stock->matrixProductsQuery(trim($search), $location)->reorder()->chunkById(500, function ($products) use ($locations, $locationIds, $writer): void {
             $quantities = $this->stock->matrixQuantities($products->modelKeys(), $locationIds);
             foreach ($products as $product) {
                 $values = [];
@@ -117,7 +119,6 @@ class StockService
             $delta = (float) $data['delta_qty'];
             $lotId = isset($data['lot_id']) ? (int) $data['lot_id'] : 0;
             $before = 0.0;
-            $cost = (float) $product->purchase_price;
             if ($lotId) {
                 $lot = $this->stock->lockedLot($lotId, (int) $product->id, $location);
                 abort_unless($lot, 404, 'LOT-ը տվյալ պահեստում չի գտնվել։');
@@ -141,15 +142,17 @@ class StockService
                 $cost = (float) $lot->unit_cost;
             } else {
                 abort_if($delta < 0, 422, 'Մնացորդը նվազեցնելու համար ընտրեք առկա LOT-ը։');
-                $lotNo = trim($data['lot_no'] ?? '');
-                abort_if($lotNo === '', 422, 'Նոր մնացորդի համար LOT-ի համարը պարտադիր է։');
                 if ($product->expiry_control && empty($data['expires_on'])) {
                     throw ValidationException::withMessages(['expires_on' => ['Այս ապրանքի համար պիտանելիության ժամկետը պարտադիր է։']]);
                 }
                 if (! empty($data['expires_on']) && $data['expires_on'] < now()->toDateString()) {
                     throw ValidationException::withMessages(['expires_on' => ['Նոր LOT-ի պիտանելիության ժամկետն անցած է։']]);
                 }
-                $cost = (float) ($data['unit_cost'] ?? $product->purchase_price);
+                $cost = (float) ($data['unit_cost'] ?? 0);
+                $lotNo = trim($data['lot_no'] ?? '');
+                if ($lotNo === '') {
+                    $lotNo = 'AUTO-'.Str::ulid();
+                }
                 abort_if($this->stock->lotExists((int) $product->id, $location, $lotNo, $data['expires_on'] ?? null), 422, 'Այս LOT-ը տվյալ պահեստում արդեն գոյություն ունի։');
                 $lotId = (int) $this->stock->createLot(['product_id' => $product->id, 'location_id' => $location, 'lot_no' => $lotNo,
                     'expires_on' => $data['expires_on'] ?? null, 'received_on' => now()->toDateString(), 'unit_cost' => $cost,

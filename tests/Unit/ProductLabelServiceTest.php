@@ -41,4 +41,18 @@ class ProductLabelServiceTest extends TestCase
         self::assertNull($result['barcode_svg']);
         self::assertStringContainsString('Code 39-ը չի աջակցում', $result['barcode_error']);
     }
+
+    public function test_catalog_product_without_identifiers_can_print_a_name_label(): void
+    {
+        $product = new Product(['name' => 'Ապրանք', 'unit' => 'հատ']);
+        $product->setAttribute('id', 12);
+        $repository = Mockery::mock(ProductLabelRepository::class);
+        $repository->shouldReceive('findActiveProduct')->once()->with(12)->andReturn($product);
+
+        $result = (new ProductLabelService($repository))->make(12);
+
+        self::assertSame('Ապրանք', $result['product']['name']);
+        self::assertNull($result['barcode_svg']);
+        self::assertNull($result['barcode_error']);
+    }
 }

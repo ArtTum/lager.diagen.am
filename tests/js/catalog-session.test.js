@@ -110,32 +110,39 @@ test('user role choices show their human titles instead of internal role names i
     } finally { view.unmount(); }
 });
 
-test('product internal codes are optional in both create and edit forms', async () => {
-    const view = await mountCatalog('products', { async get(endpoint) {
-        if (endpoint.startsWith('pages/')) return list();
-        if (endpoint.endsWith('/options')) return options('Choices');
-        return { data: { data: { ...row(), code: 'EXISTING', unit: 'pcs' } } };
-    } });
+test('product creation and editing omit legacy catalog fields', async () => {
+    const requests = [];
+    const legacy = { code: 'EXISTING', barcode: 'BARCODE', supplier_id: 3, purchase_price: 123, optimal_qty: 10 };
+    const view = await mountCatalog('products', {
+        async get(endpoint) {
+            if (endpoint.startsWith('pages/')) return list();
+            if (endpoint.endsWith('/options')) return options('Choices');
+            return { data: { data: { ...row(), ...legacy, unit: 'pcs' } } };
+        },
+        async post(endpoint, payload) { requests.push({ endpoint, payload }); },
+        async put(endpoint, payload) { requests.push({ endpoint, payload }); },
+    }, actor('products', 1, { 'purchases.view': true }));
     try {
         await settle(); create(view); await settle();
         for (const editing of [false, true]) {
             if (editing) {
-                draft(view).querySelector('.close-button').click(); await settle();
                 view.root.querySelector('[title="Խմբագրել"]').click(); await settle();
             }
-            const field = [...draft(view).querySelectorAll('.form-field')].find((field) => field.textContent.includes('Ներքին կոդ'));
-            const code = field.querySelector('input');
-            change(code, ''); await settle();
-            assert.equal(code.required, false);
-            assert.equal(code.checkValidity(), true);
-            assert.doesNotMatch(field.textContent, /\*/);
+            assert.doesNotMatch(draft(view).textContent, /Ներքին կոդ|Շտրիխ կոդ|Մատակարար|Գնման գին|OPTIMAL/);
+            change(nameInput(view), 'Catalog product');
+            submit(draft(view)); await settle();
+        }
+        assert.deepEqual(requests.map(({ endpoint }) => endpoint), ['catalog/products', 'catalog/products/1']);
+        for (const { payload } of requests) {
+            assert.equal(payload.name, 'Catalog product');
+            for (const key of Object.keys(legacy)) assert.equal(Object.hasOwn(payload, key), false, key);
         }
     } finally { view.unmount(); }
 });
 
 for (const [page, limits] of [
     ['branches', { 'Անվանում': 160, 'Կոդ': 40 }],
-    ['products', { 'Ապրանքի անվանում': 190, 'Ներքին կոդ': 80, 'Չափման միավոր': 50 }],
+    ['products', { 'Ապրանքի անվանում': 190, 'Չափման միավոր': 50 }],
     ['users', { 'Անուն': 160 }],
 ]) {
     test(`${page} inputs expose the API's name, code and unit length limits`, async () => {

@@ -292,6 +292,131 @@ async function purchasingShell(api, user, path) {
 const purchaseSnapshot = (records = []) => ({ data: { data: records, columns: { order_no: 'Order', status: 'Status' }, pagination: { total: records.length, per_page: 15, current_page: 1, last_page: 1 } } });
 const receiptOrder = { id: 7, order_no: 'ORDER-7', supplier: 'Supplier', items: [{ id: 4, name: 'Reagent', code: 'REAG-4', unit: 'հատ', ordered_qty: 10, received_qty: 6, expiry_control: true }] };
 
+test('a new purchase order saves the reference number and accepts a blank unit price', async () => {
+    const writes = [];
+    const view = await purchasingShell({
+        async get(endpoint) {
+            if (endpoint === 'purchasing/purchases/options') {
+                return { data: { data: { suppliers: [{ id: 1, name: 'Supplier' }], products: [{ id: 4, name: 'Item' }] } } };
+            }
+            return purchaseSnapshot();
+        },
+        async post(endpoint, body) { writes.push({ endpoint, body }); },
+    }, { id: 8, permissions: { 'purchases.view': true, 'purchases.create': true } }, '/purchases');
+    try {
+        await settle();
+        view.root.querySelector('.page-heading .primary-button').click();
+        await settle();
+        const form = view.root.querySelector('.purchase-modal');
+        const price = form.querySelector('.purchase-line input[step="0.01"]');
+        assert.equal(price.value, '');
+        assert.equal(price.required, false);
+        assert.equal(price.checkValidity(), true);
+        const reference = form.querySelector('.form-grid input[maxlength="100"]');
+        assert.equal(reference.required, false);
+        assert.match(reference.closest('label').textContent, /Ռեկվիզիտի համար/);
+        const fields = [
+            [form.querySelector('.form-grid select'), '1', 'change'],
+            [reference, '00042/Ա', 'input'],
+            [form.querySelector('.purchase-line select'), '4', 'change'],
+            [form.querySelector('.purchase-line input[step="0.001"]'), '7', 'input'],
+        ];
+        for (const [input, value, event] of fields) {
+            input.value = value;
+            input.dispatchEvent(new dom.window.Event(event, { bubbles: true }));
+        }
+        form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(writes[0].endpoint, 'purchases');
+        assert.equal(writes[0].body.reference_no, '00042/Ա');
+        assert.deepEqual(writes[0].body.items, [{ product_id: 4, qty: 7, unit_cost: 0 }]);
+    } finally { view.unmount(); }
+});
+
+test('an approved purchase can search order lines and add a product without dropping filtered lines', async () => {
+    const writes = [];
+    const order = {
+        id: 7, order_no: 'ORDER-7', status: 'approved', supplier_id: 1, ordered_on: '2026-11-16',
+        expected_on: null, note: '', reference_no: '00042/Ա', locked_header: true, revision: '1'.repeat(64),
+        items: [{ id: 4, product_id: 10, qty: 5, unit_cost: 120, received_qty: 2, min_qty: 2, locked: true }],
+    };
+    const view = await purchasingShell({
+        async get(endpoint) {
+            if (endpoint === 'purchases/7') {
+                return { data: { data: {
+                    order, suppliers: [{ id: 1, name: 'Supplier' }], products: [{ id: 10, name: 'Հելիկո (Antigen)' }, { id: 11, name: 'Նոր ապրանք' }],
+                } } };
+            }
+            return purchaseSnapshot([order]);
+        },
+        async put(endpoint, body) { writes.push({ endpoint, body }); },
+    }, { id: 8, permissions: { 'purchases.view': true, 'purchases.edit': true, 'purchases.approve': true } }, '/purchases');
+    try {
+        await settle();
+        const edit = view.root.querySelector('.purchase-order-actions [aria-label="Խմբագրել"]');
+        assert.ok(edit);
+        edit.click(); await settle();
+        const form = view.root.querySelector('.purchase-modal');
+        assert.match(form.querySelector('.modal-header').textContent, /ORDER-7/);
+        assert.equal(form.querySelector('.form-grid input[maxlength="100"]').value, '00042/Ա');
+        assert.equal(form.querySelector('.form-grid select').disabled, true);
+        const received = form.querySelector('.purchase-line');
+        assert.equal(received.querySelector('select').disabled, true);
+        assert.equal(received.querySelector('input[step="0.01"]').disabled, true);
+        assert.equal(received.querySelector('input[step="0.001"]').min, '2');
+
+        const search = form.querySelector('input[type="search"]');
+        const searchFor = async (value) => {
+            search.value = value;
+            search.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+            await settle();
+        };
+        await searchFor('ANTIGEN ՀԵԼԻԿՈ');
+        assert.equal(received.style.display, '');
+        await searchFor('ուրիշ անուն');
+        assert.equal(received.style.display, 'none');
+        assert.match(form.querySelector('[role="status"]').textContent, /համապատասխան ապրանք չկա/);
+        const enter = new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+        search.dispatchEvent(enter);
+        assert.equal(enter.defaultPrevented, true);
+
+        form.querySelector('.add-line').click(); await settle();
+        assert.equal(search.value, '');
+        const added = form.querySelectorAll('.purchase-line')[1];
+        for (const [input, value, event] of [
+            [added.querySelector('select'), '11', 'change'],
+            [added.querySelector('input[step="0.001"]'), '7', 'input'],
+        ]) {
+            input.value = value;
+            input.dispatchEvent(new dom.window.Event(event, { bubbles: true }));
+        }
+        const receivedQty = received.querySelector('input[step="0.001"]');
+        receivedQty.value = '1';
+        receivedQty.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        await searchFor('նոր');
+        assert.equal(received.style.display, 'none');
+        assert.equal(added.style.display, '');
+        assert.equal(form.checkValidity(), false);
+        await settle();
+        assert.equal(search.value, '');
+        assert.equal(received.style.display, '');
+        receivedQty.value = '5';
+        receivedQty.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        await searchFor('նոր');
+        assert.equal(form.checkValidity(), true);
+        assert.equal(received.style.display, 'none');
+        form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(writes[0].endpoint, 'purchases/7');
+        assert.equal(writes[0].body.revision, order.revision);
+        assert.deepEqual(writes[0].body.items, [
+            { id: 4, product_id: 10, qty: 5, unit_cost: 120 },
+            { product_id: 11, qty: 7, unit_cost: 0 },
+        ]);
+        assert.equal(view.root.querySelector('.purchase-modal'), null);
+    } finally { view.unmount(); }
+});
+
 test('an approved purchase shortcut opens its outstanding receipt lines without writing or showing full orders as receivable', async () => {
     const calls = [];
     const user = { id: 8, permissions: { 'purchases.view': true, 'receipts.view': true, 'receipts.create': true } };
@@ -314,12 +439,129 @@ test('an approved purchase shortcut opens its outstanding receipt lines without 
         assert.equal(view.router.currentRoute.value.path, '/receipts');
         assert.equal(view.root.querySelector('.purchase-modal select').value, '7');
         assert.match(view.root.querySelector('.receipt-line').textContent, /Պատվերի մնացորդ՝ 4/);
+        assert.equal(view.root.querySelector('.receipt-line input[type="number"]').value, '4');
         assert.ok(calls.includes('purchasing/receipts/options'));
     } finally { view.unmount(); }
 
     const viewer = await purchasingShell(api, { id: 8, permissions: { 'purchases.view': true, 'receipts.view': true } }, '/purchases');
     try { await settle(); assert.equal(viewer.root.querySelector('tbody a[href="/receipts?order=7"]'), null); }
     finally { viewer.unmount(); }
+});
+
+test('receipt viewers can inspect registered items and closing the modal ignores a late result', async () => {
+    const waiting = deferred();
+    const second = { receipt_no: 'REC-9', supplier: 'Supplier', received_on: '2026-11-24',
+        items: [{ id: 1, name: 'Ստացված ապրանք', qty: '3.125', unit: 'հատ', expires_on: '2027-12-31', bin_location: 'A-02' }] };
+    const view = await purchasingShell({
+        async get(endpoint) {
+            if (endpoint === 'receipts/7') return waiting.promise;
+            if (endpoint === 'receipts/9') return { data: { data: second } };
+            assert.equal(endpoint, 'pages/receipts');
+            const response = purchaseSnapshot([{ id: 7, receipt_no: 'REC-7' }, { id: 9, receipt_no: 'REC-9' }]);
+            response.data.columns = { receipt_no: 'Մուտք' };
+            return response;
+        },
+        async post() { assert.fail('Receipt details are read-only'); },
+    }, { id: 8, permissions: { 'receipts.view': true } }, '/receipts');
+    try {
+        await settle();
+        const buttons = view.root.querySelectorAll('tbody button');
+        assert.deepEqual([...buttons].map((button) => button.textContent.trim()), ['Դիտել մուտքը', 'Դիտել մուտքը']);
+        buttons[0].click(); await settle();
+        assert.match(view.root.querySelector('.receipt-detail-modal').textContent, /բեռնվում են/);
+        view.root.querySelector('.receipt-detail-modal .close-button').click(); await settle();
+        buttons[1].click(); await settle();
+        waiting.resolve({ data: { data: { receipt_no: 'REC-7', items: [] } } }); await settle();
+        const inspection = view.root.querySelector('.receipt-detail-modal');
+        assert.match(inspection.textContent, /REC-9/);
+        assert.doesNotMatch(inspection.textContent, /REC-7/);
+        assert.match(inspection.textContent, /Ստացված ապրանք/);
+        assert.match(inspection.textContent, /3[.,]125 հատ/);
+        assert.match(inspection.textContent, /31\.12\.2027.*A-02/s);
+    } finally { view.unmount(); }
+});
+
+test('a receipt sends the stock quantity and shelf without any LOT controls or lookup', async () => {
+    const reads = [];
+    const writes = [];
+    const view = await purchasingShell({
+        async get(endpoint) {
+            reads.push(endpoint);
+            if (endpoint === 'purchasing/receipts/options') {
+                return { data: { data: { suppliers: [], products: [], orders: [receiptOrder] } } };
+            }
+            return purchaseSnapshot();
+        },
+        async post(endpoint, body) { writes.push({ endpoint, body }); },
+    }, { id: 8, permissions: { 'receipts.view': true, 'receipts.create': true } }, '/receipts?order=7');
+    try {
+        await settle();
+        const form = view.root.querySelector('.purchase-modal');
+        assert.doesNotMatch(form.textContent, /LOT/);
+        assert.equal(form.querySelectorAll('.receipt-line').length, 1);
+        assert.equal(form.querySelector('.receipt-line input[type="number"]').max, '4');
+        assert.equal(reads.some((endpoint) => endpoint.endsWith('/lots')), false);
+        const shelf = form.querySelector('.receipt-line input:not([type])');
+        shelf.value = 'A-02';
+        shelf.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        await settle();
+        assert.equal(writes[0].endpoint, 'receipts');
+        assert.deepEqual(writes[0].body.items, [
+            { purchase_order_item_id: 4, qty: 4, expires_on: '', bin_location: 'A-02' },
+        ]);
+    } finally { view.unmount(); }
+});
+
+test('purchase approval preloads editable quantities and receives without LOT controls', async () => {
+    const reads = [];
+    const writes = [];
+    const user = { id: 8, permissions: {
+        'purchases.view': true, 'purchases.approve': true, 'receipts.view': true, 'receipts.create': true,
+    } };
+    const firstItem = { ...receiptOrder.items[0], received_qty: 0, expiry_control: false };
+    const order = { ...receiptOrder, items: [firstItem, { ...firstItem, id: 5, name: 'Second item', ordered_qty: 2.375 }] };
+    const view = await purchasingShell({
+        async get(endpoint, config) {
+            if (endpoint === 'purchasing/receipts/options') {
+                reads.push(config.params);
+                return { data: { data: { suppliers: [], products: [], orders: [order] } } };
+            }
+            return purchaseSnapshot(endpoint === 'pages/purchases' ? [{ id: 7, order_no: 'ORDER-7', status: 'pending' }] : []);
+        },
+        async post(endpoint, body) { writes.push({ endpoint, body }); },
+    }, user, '/purchases');
+    try {
+        await settle();
+        const action = view.root.querySelector('tbody a[href="/receipts?order=7&approve=1"]');
+        assert.ok(action);
+        action.click(); await settle(); await settle();
+        assert.deepEqual(reads, [{ approval_order_id: 7 }]);
+        assert.equal(writes.length, 0);
+        const form = view.root.querySelector('.purchase-modal');
+        assert.equal(form.querySelector('select').value, '7');
+        assert.equal(form.querySelector('select').disabled, true);
+
+        const [qty, otherQty] = form.querySelectorAll('.receipt-line input[type="number"]');
+        assert.equal(qty.value, '10');
+        assert.equal(otherQty.value, '2.375');
+        qty.value = '3';
+        qty.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        assert.doesNotMatch(form.textContent, /LOT/);
+        form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+        await settle();
+
+        assert.equal(writes.length, 1);
+        const [{ endpoint, body }] = writes;
+        assert.equal(endpoint, 'receipts');
+        assert.equal(body.purchase_order_id, 7);
+        assert.equal(body.approve_order, true);
+        assert.deepEqual(body.items, [
+            { purchase_order_item_id: 4, qty: 3, expires_on: '', bin_location: '' },
+            { purchase_order_item_id: 5, qty: 2.375, expires_on: '', bin_location: '' },
+        ]);
+        assert.match(view.root.querySelector('.notice-success').textContent, /հաստատվեց.*մուտքը գրանցվեց/);
+    } finally { view.unmount(); }
 });
 
 test('a receipt deep link with no outstanding order explains the issue instead of opening an empty form', async () => {

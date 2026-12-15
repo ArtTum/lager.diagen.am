@@ -12,6 +12,7 @@ import { formatDisplayDate } from '@/dateUtils';
 import { statusOptions } from '@/workflowStatus';
 import StatusBadge from '@/components/StatusBadge.vue';
 import WorkflowStatusGuide from '@/components/WorkflowStatusGuide.vue';
+import DestructiveConfirmDialog from '@/components/DestructiveConfirmDialog.vue';
 
 const route = useRoute();
 const user = ref(currentUser());
@@ -32,6 +33,8 @@ const inspectionError = ref('');
 const inspection = ref(null);
 const inspectionStale = ref(false);
 const inspectionTarget = ref(null);
+const discardTarget = ref(null);
+const discardError = ref('');
 const locations = computed(() => result.value?.locations || []);
 const rows = computed(() => result.value?.data || []);
 const filterSelects = [{ key: 'status', label: 'Կարգավիճակ', allLabel: 'Բոլոր փուլերը', options: statusOptions('inventory') }];
@@ -43,6 +46,7 @@ const visibleLines = computed(() => {
     .filter(Boolean).join(' ').toLocaleLowerCase('hy-AM').includes(query));
 });
 const can = (code) => Boolean(user.value?.permissions?.[code]);
+const canDiscard = (row) => row?.can_discard === true && can('inventory.view') && can('inventory.create');
 const canIndependentlyApprove = (row) => row?.status === 'counted' && row.lines_count > 0 && can('inventory.view') && can('inventory.approve') && Number(row.started_by) > 0 && Number(user.value?.id) > 0 && Number(row.started_by) !== Number(user.value?.id);
 const canApproveInspection = computed(() => {
   const session = inspection.value;
@@ -81,7 +85,7 @@ watch(search, () => { clearTimeout(debounce); debounce = setTimeout(() => load(1
 const updateUser = (event) => {
   const changed = userContextChanged(user.value, event.detail); user.value = event.detail;
   if (!changed) return;
-  closeInspection(); closeInventoryForm(); mutationSessionVersion += 1; listRequestVersion += 1;
+  closeInspection(); closeInventoryForm(); closeDiscard(); mutationSessionVersion += 1; listRequestVersion += 1;
   saving.value = false; busy.value = false; result.value = null; suppliers.value = []; error.value = ''; notice.value = '';
   if (can('inventory.view')) load(1);
 };
@@ -92,11 +96,49 @@ const invalidateInspection = () => {
   if (dialog.value === 'approve') { dialog.value = ''; selected.value = null; }
 };
 onMounted(() => { load(); window.addEventListener('lager:user', updateUser); window.addEventListener('lager:data-changed', invalidateInspection); });
-onBeforeUnmount(() => { listRequestVersion += 1; mutationSessionVersion += 1; closeInventoryForm(); closeInspection(); clearTimeout(debounce); window.removeEventListener('lager:user', updateUser); window.removeEventListener('lager:data-changed', invalidateInspection); });
+onBeforeUnmount(() => { listRequestVersion += 1; mutationSessionVersion += 1; closeInventoryForm(); closeInspection(); closeDiscard(); clearTimeout(debounce); window.removeEventListener('lager:user', updateUser); window.removeEventListener('lager:data-changed', invalidateInspection); });
 
 function closeInventoryForm() {
   formRequestVersion += 1; dialog.value = ''; selected.value = null;
   Object.keys(counts).forEach((key) => delete counts[key]);
+}
+
+function closeDiscard() {
+  discardTarget.value = null;
+  discardError.value = '';
+}
+
+function openDiscard(row) {
+  if (saving.value || !canDiscard(row)) return;
+  closeInventoryForm();
+  closeInspection();
+  discardError.value = '';
+  discardTarget.value = row;
+}
+
+async function discard() {
+  const row = discardTarget.value;
+  if (saving.value || !canDiscard(row)) return;
+  const session = mutationSessionVersion;
+  saving.value = true;
+  discardError.value = '';
+  try {
+    await api.delete(`inventory/${row.id}`, { data: { confirm: true } });
+    if (session !== mutationSessionVersion) return;
+    closeDiscard();
+    notice.value = 'Գույքագրումը ջնջվեց։';
+    const page = result.value?.pagination.current_page || 1;
+    await load(page);
+    const lastPage = result.value?.pagination.last_page || 1;
+    if (session === mutationSessionVersion && page > lastPage) await load(lastPage);
+    setTimeout(() => { if (session === mutationSessionVersion) notice.value = ''; }, 3500);
+  } catch (failure) {
+    if (session === mutationSessionVersion) {
+      discardError.value = failure.response?.data?.message || 'Գույքագրումը չհաջողվեց ջնջել։';
+    }
+  } finally {
+    if (session === mutationSessionVersion) saving.value = false;
+  }
 }
 
 function closeInspection() {
@@ -133,7 +175,7 @@ function countDifference(line) {
 }
 
 function openStart() {
-  if (saving.value || !can('inventory.view') || !can('inventory.create')) return;
+  if (busy.value || !result.value || saving.value || !can('inventory.view') || !can('inventory.create')) return;
   closeInventoryForm(); closeInspection();
   if (!locations.value.length) { error.value = 'Ակտիվ պահեստ չի գտնվել։'; return; }
   start.location_id = String(locations.value[0].id);
@@ -234,19 +276,19 @@ useLiveRefresh(() => load(result.value?.pagination.current_page || 1), { isBusy:
 </script>
 
 <template>
-  <div class="page-heading"><div><p class="eyebrow">ՊԱՇԱՐԻ ՎԵՐԱՀՍԿՈՒՄ</p><h1>{{ route.meta.title }}</h1><p class="muted">Հաշվառեք LOT-երով մնացորդները և տարբերությունները կիրառեք միայն անկախ հաստատումից հետո։</p></div><button v-if="can('inventory.create')" class="primary-button" @click="openStart"><AppIcon name="add" /> Սկսել գույքագրում</button></div>
+  <div class="page-heading"><div><p class="eyebrow">ՊԱՇԱՐԻ ՎԵՐԱՀՍԿՈՒՄ</p><h1>{{ route.meta.title }}</h1><p class="muted">Հաշվառեք LOT-երով մնացորդները և տարբերությունները կիրառեք միայն անկախ հաստատումից հետո։</p></div><button v-if="can('inventory.create')" class="primary-button" :disabled="busy || saving || !result" @click="openStart"><AppIcon name="add" /> Սկսել գույքագրում</button></div>
   <div v-if="error && !dialog" class="alert-error" role="alert">{{ error }}</div><div v-if="notice" class="notice-success" role="status">{{ notice }}</div>
   <WorkflowStatusGuide workflow="inventory" />
   <section class="table-card"><div class="table-toolbar"><label class="search-input"><span class="search-icon"><AppIcon name="search" /></span><input v-model="search" class="form-control" placeholder="Որոնել համարով կամ պահեստով…"></label><div class="list-count">Գրառումներ՝ <b>{{ result?.pagination.total ?? '…' }}</b></div><ExportActions page="inventory" endpoint="inventory/export" :search="search" :filters="filters" :disabled="busy" /></div>
     <ListFilterBar :model-value="filters" @change="filters[$event.key] = $event.value" :selects="filterSelects" :date-range="true" @apply="load(1)" @reset="resetFilters" />
     <div class="table-scroll"><table class="data-table"><thead><tr><th>Համար</th><th>Պահեստ</th><th>Տողեր</th><th>Սկսել է</th><th>Ամսաթիվ</th><th>Կարգավիճակ</th><th>Գործողություն</th></tr></thead><tbody>
-      <tr v-for="row in rows" :key="row.id"><td><strong>{{ row.inventory_no }}</strong></td><td>{{ row.location?.name || 'Կենտրոնական պահեստ' }}</td><td>{{ row.counted_lines_count }}/{{ row.lines_count }}</td><td>{{ row.starter?.name || '—' }}</td><td>{{ formatDisplayDate(row.started_at) }}</td><td><StatusBadge workflow="inventory" :status="row.status" :description="statusDescription(row)" /></td><td><div class="table-actions"><button v-if="can('inventory.view')" type="button" class="secondary-button compact-action inventory-inspection-trigger" @click="openInspection(row)">Դիտել հաշվարկը</button><button v-if="['open','counted'].includes(row.status) && row.lines_count > 0 && can('inventory.edit')" class="secondary-button compact-action" @click="openCount(row)">{{ row.status === 'counted' ? 'Խմբագրել հաշվարկը' : 'Լրացնել քանակները' }}</button><span v-else-if="['open','counted'].includes(row.status) && row.lines_count === 0" class="workflow-status state-warning" title="Այս գրառման սկզբնական մնացորդները պահպանված չեն։ Սկսեք նոր գույքագրում։">Տողերը բացակայում են</span><button v-if="canIndependentlyApprove(row)" class="primary-button compact-action" @click="openInspection(row)">Անկախ հաստատել</button><RouterLink v-if="row.status==='closed' && can('inventory.view')" class="secondary-button compact-action" :to="`/inventory/${row.id}/act`">Տպել ակտը</RouterLink></div></td></tr>
+      <tr v-for="row in rows" :key="row.id"><td><strong>{{ row.inventory_no }}</strong></td><td>{{ row.location?.name || 'Կենտրոնական պահեստ' }}</td><td>{{ row.counted_lines_count }}/{{ row.lines_count }}</td><td>{{ row.starter?.name || '—' }}</td><td>{{ formatDisplayDate(row.started_at) }}</td><td><StatusBadge workflow="inventory" :status="row.status" :description="statusDescription(row)" /></td><td><div class="table-actions"><button v-if="can('inventory.view')" type="button" class="secondary-button compact-action inventory-inspection-trigger" @click="openInspection(row)">Դիտել հաշվարկը</button><button v-if="['open','counted'].includes(row.status) && row.lines_count > 0 && can('inventory.edit')" class="secondary-button compact-action" @click="openCount(row)">{{ row.status === 'counted' ? 'Խմբագրել հաշվարկը' : 'Լրացնել քանակները' }}</button><span v-else-if="['open','counted'].includes(row.status) && row.lines_count === 0" class="workflow-status state-warning" title="Այս գրառման սկզբնական մնացորդները պահպանված չեն։ Սկսեք նոր գույքագրում։">Տողերը բացակայում են</span><button v-if="canIndependentlyApprove(row)" class="primary-button compact-action" @click="openInspection(row)">Անկախ հաստատել</button><RouterLink v-if="row.status==='closed' && can('inventory.view')" class="secondary-button compact-action" :to="`/inventory/${row.id}/act`">Տպել ակտը</RouterLink><button v-if="canDiscard(row)" type="button" class="danger-button compact-action" :disabled="saving" @click="openDiscard(row)"><AppIcon name="trash" />Ջնջել</button></div></td></tr>
       <tr v-if="!busy && result && !rows.length"><td colspan="7" class="table-empty">Գույքագրման գրառումներ չկան։ Սկսեք առաջին գույքագրումը։</td></tr><tr v-if="busy && !result"><td colspan="7" class="table-empty">Բեռնվում է…</td></tr>
     </tbody></table></div><Pagination v-if="result" :pagination="result.pagination" :busy="busy" @page-change="load" @per-page-change="load(1, $event)" /></section>
 
   <div v-if="dialog==='start'" class="modal-backdrop" @keydown.esc="closeInventoryForm"><form class="modal-card" @submit.prevent="save"><div class="modal-header"><div><p class="eyebrow">ԳՈՒՅՔԱԳՐՄԱՆ ՍԿԻԶԲ</p><h2>Սկսել նոր գույքագրում</h2><p>Մնացորդները կֆիքսվեն հենց այս պահին՝ LOT առ LOT։</p></div><button aria-label="Փակել" type="button" class="icon-button close-button" @click="closeInventoryForm"><AppIcon name="xmark" /></button></div><div class="form-grid"><label class="form-field span-2">Պահեստ *<select v-searchable-select v-model="start.location_id" class="form-control" required><option v-for="location in locations" :key="location.id" :value="String(location.id)">{{ location.name }}</option></select></label><label class="form-field span-2">Նշում<textarea v-model.trim="start.note" class="form-control"></textarea></label></div><p v-if="error" class="form-error">{{ error }}</p><div class="modal-actions"><button type="button" class="secondary-button" @click="closeInventoryForm">Չեղարկել</button><button class="primary-button" :disabled="saving">{{ saving ? 'Սկսվում է…' : 'Սկսել գույքագրումը' }}</button></div></form></div>
 
-  <div v-if="dialog==='count' && selected" class="modal-backdrop" @keydown.esc="closeInventoryForm"><form class="modal-card inventory-modal" @submit.prevent="save"><div class="modal-header"><div><p class="eyebrow">{{ selected.inventory_no }}</p><h2>Փաստացի հաշվարկ</h2><p>Յուրաքանչյուր տողի տարբերության դեպքում նշեք պատճառը։ Նոր LOT-ի տվյալները լրացվում են, եթե ապրանքի հաշվառված քանակը զրո է։</p></div><button aria-label="Փակել" type="button" class="icon-button close-button" @click="closeInventoryForm"><AppIcon name="xmark" /></button></div><div v-if="!selected.lines?.length" class="inventory-empty-state" role="alert"><span class="metric-icon amber"><AppIcon name="alert" /></span><div><strong>Այս գույքագրումը տողեր չունի</strong><p>Սկզբնական մնացորդները չեն պահպանվել, ուստի դրանց հիման վրա հաշվարկ ներկայացնել հնարավոր չէ։ Փակեք այս պատուհանը և սկսեք նոր գույքագրում։</p></div></div><div v-else class="inventory-count-content"><div class="inventory-count-toolbar"><label class="search-input"><span class="search-icon"><AppIcon name="search" /></span><input v-model.trim="lineSearch" class="form-control" placeholder="Որոնել ապրանքով, կոդով կամ LOT-ով…"></label><span class="list-count">Գտնվել է <b>{{ visibleLines.length }}</b> / {{ selected.lines.length }} տող</span></div><div class="inventory-lines"><article v-for="line in visibleLines" :key="line.id" class="inventory-line"><div class="inventory-product"><strong>{{ line.product.code }} · {{ line.product.name }}</strong><small>LOT {{ line.lot?.lot_no || '—' }} · Հաշվառված՝ {{ line.expected_qty }} {{ line.product.unit }}</small></div><label class="form-field">Փաստացի քանակ *<input v-model="counts[line.id].counted_qty" class="form-control" type="number" min="0" step="0.001" required></label><label class="form-field">Տարբերության պատճառ<input v-model.trim="counts[line.id].reason" class="form-control" placeholder="Պարտադիր է, եթե կա տարբերություն"></label>
+  <div v-if="dialog==='count' && selected" class="modal-backdrop" @keydown.esc="closeInventoryForm"><form class="modal-card inventory-modal" @submit.prevent="save"><div class="modal-header"><div><p class="eyebrow">{{ selected.inventory_no }}</p><h2>Փաստացի հաշվարկ</h2><p>Յուրաքանչյուր տողի տարբերության դեպքում նշեք պատճառը։ Նոր LOT-ի տվյալները լրացվում են, եթե ապրանքի հաշվառված քանակը զրո է։</p></div><button aria-label="Փակել" type="button" class="icon-button close-button" @click="closeInventoryForm"><AppIcon name="xmark" /></button></div><div v-if="!selected.lines?.length" class="inventory-empty-state" role="alert"><span class="metric-icon amber"><AppIcon name="alert" /></span><div><strong>Այս գույքագրումը տողեր չունի</strong><p>Սկզբնական մնացորդները չեն պահպանվել, ուստի դրանց հիման վրա հաշվարկ ներկայացնել հնարավոր չէ։ Փակեք այս պատուհանը և սկսեք նոր գույքագրում։</p></div></div><div v-else class="inventory-count-content"><div class="inventory-count-toolbar"><label class="search-input"><span class="search-icon"><AppIcon name="search" /></span><input v-model.trim="lineSearch" class="form-control" placeholder="Որոնել ապրանքով, կոդով կամ LOT-ով…"></label><span class="list-count">Գտնվել է <b>{{ visibleLines.length }}</b> / {{ selected.lines.length }} տող</span></div><div class="inventory-lines"><article v-for="line in visibleLines" :key="line.id" class="inventory-line"><div class="inventory-product"><strong>{{ line.product.code ? line.product.code + ' · ' : '' }}{{ line.product.name }}</strong><small>LOT {{ line.lot?.lot_no || '—' }} · Հաշվառված՝ {{ line.expected_qty }} {{ line.product.unit }}</small></div><label class="form-field">Փաստացի քանակ *<input v-model="counts[line.id].counted_qty" class="form-control" type="number" min="0" step="0.001" required></label><label class="form-field">Տարբերության պատճառ<input v-model.trim="counts[line.id].reason" class="form-control" placeholder="Պարտադիր է, եթե կա տարբերություն"></label>
       <div v-if="!line.lot_id" class="inventory-new-lot"><strong>Նոր LOT-ի տվյալներ</strong><label class="form-field">LOT համար<input v-model.trim="counts[line.id].lot_no" class="form-control" maxlength="100"></label><label class="form-field">Պիտանի է մինչև<DatePicker v-model="counts[line.id].expires_on" /></label><label class="form-field">Մատակարար<select v-searchable-select v-model="counts[line.id].supplier_id" class="form-control"><option value="">Նշված չէ</option><option v-for="supplier in suppliers" :key="supplier.id" :value="supplier.id">{{ supplier.name }}</option></select></label><label v-if="can('purchases.view')" class="form-field">Միավորի արժեք<input v-model="counts[line.id].unit_cost" class="form-control" type="number" min="0" step="0.01"></label><label class="form-field">Պահեստային տեղ<input v-model.trim="counts[line.id].bin_location" class="form-control"></label></div>
     </article><div v-if="!visibleLines.length" class="table-empty">Որոնմամբ համապատասխան տող չի գտնվել։</div></div></div><p v-if="error" class="form-error">{{ error }}</p><div class="modal-actions"><button type="button" class="secondary-button" @click="closeInventoryForm">Փակել</button><button class="primary-button" :disabled="saving || !selected.lines?.length">{{ saving ? 'Պահպանվում է…' : 'Ներկայացնել հաստատման' }}</button></div></form></div>
 
@@ -260,12 +302,23 @@ useLiveRefresh(() => load(result.value?.pagination.current_page || 1), { isBusy:
       <template v-if="inspection">
         <p>{{ inspection.location?.name || 'Կենտրոնական պահեստ' }} · {{ inspection.starter?.name || '—' }}</p>
         <StatusBadge workflow="inventory" :status="inspection.status" :description="statusDescription(inspection)" />
-        <div class="table-scroll"><table class="data-table inventory-comparison-table"><thead><tr><th>Ապրանք / LOT</th><th>Հաշվառված</th><th>Փաստացի</th><th>Տարբերություն</th><th>Միավոր</th><th>Տարբերության պատճառ</th></tr></thead><tbody><tr v-for="line in inspection.lines" :key="line.id"><td><strong>{{ line.product?.code || '—' }} · {{ line.product?.name || '—' }}</strong><small class="cell-subtitle">LOT {{ line.lot?.lot_no || line.counted_lot_no || '—' }}</small><small v-if="line.counted_expires_on || line.lot?.expires_on" class="cell-subtitle">Պիտանի է մինչև {{ formatDisplayDate(line.counted_expires_on || line.lot.expires_on) }}</small></td><td>{{ line.expected_qty ?? '—' }}</td><td>{{ line.counted_qty ?? '—' }}</td><td>{{ countDifference(line) }}</td><td>{{ line.product?.unit || '—' }}</td><td>{{ line.difference_reason || '—' }}</td></tr><tr v-if="!inspection.lines.length"><td colspan="6" class="table-empty">Հաշվարկի տողերը բացակայում են։</td></tr></tbody></table></div>
+        <div class="table-scroll"><table class="data-table inventory-comparison-table"><thead><tr><th>Ապրանք / LOT</th><th>Հաշվառված</th><th>Փաստացի</th><th>Տարբերություն</th><th>Միավոր</th><th>Տարբերության պատճառ</th></tr></thead><tbody><tr v-for="line in inspection.lines" :key="line.id"><td><strong>{{ line.product?.code ? line.product.code + ' · ' : '' }}{{ line.product?.name || '—' }}</strong><small class="cell-subtitle">LOT {{ line.lot?.lot_no || line.counted_lot_no || '—' }}</small><small v-if="line.counted_expires_on || line.lot?.expires_on" class="cell-subtitle">Պիտանի է մինչև {{ formatDisplayDate(line.counted_expires_on || line.lot.expires_on) }}</small></td><td>{{ line.expected_qty ?? '—' }}</td><td>{{ line.counted_qty ?? '—' }}</td><td>{{ countDifference(line) }}</td><td>{{ line.product?.unit || '—' }}</td><td>{{ line.difference_reason || '—' }}</td></tr><tr v-if="!inspection.lines.length"><td colspan="6" class="table-empty">Հաշվարկի տողերը բացակայում են։</td></tr></tbody></table></div>
         <p v-if="inspection.status === 'counted' && canIndependentlyApprove({ ...inspection, lines_count: inspection.lines.length }) && !canApproveInspection && !inspectionBusy && !inspectionStale" class="form-error" role="alert">Հաշվարկի բոլոր տողերը պետք է ամբողջությամբ բեռնված և լրացված լինեն՝ հաստատելու համար։</p>
       </template>
       <div class="modal-actions"><button type="button" class="secondary-button" :disabled="inspectionBusy || saving" @click="openInspection(inspectionTarget)">Թարմացնել հաշվարկը</button><button type="button" class="secondary-button" @click="closeInspection">Փակել</button><button v-if="canApproveInspection" type="button" class="primary-button" :disabled="saving" @click="confirmInspectedApproval">Անկախ հաստատել</button></div>
     </section>
   </div>
+  <DestructiveConfirmDialog
+    v-if="discardTarget"
+    title="Ջնջե՞լ դատարկ գույքագրումը"
+    :entity="discardTarget.inventory_no"
+    description="Գույքագրման սևագիրը կջնջվի իր բոլոր չլրացված տողերով։"
+    busy-label="Ջնջվում է…"
+    :busy="saving"
+    :error="discardError"
+    @cancel="!saving && closeDiscard()"
+    @confirm="discard"
+  />
 </template>
 
 <style scoped>

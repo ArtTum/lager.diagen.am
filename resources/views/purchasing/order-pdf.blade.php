@@ -35,6 +35,9 @@
 <body>
     <h1>Գնման պատվեր</h1>
     <p class="order-number">{{ $document['order_no'] }}</p>
+    @isset($document['reference_no'])
+        <p class="detail"><span class="label">Ռեկվիզիտի համար</span> {{ $document['reference_no'] }}</p>
+    @endisset
     <table class="parties">
         <tr>
             <td width="48%">

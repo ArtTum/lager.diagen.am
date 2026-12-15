@@ -26,6 +26,7 @@ class PurchaseReceiptAvailabilityTest extends TestCase
         Schema::create('purchase_orders', static function (Blueprint $table): void {
             $table->id();
             $table->string('order_no');
+            $table->string('reference_no', 100)->nullable();
             $table->unsignedBigInteger('supplier_id');
             $table->string('status');
             $table->date('ordered_on');
@@ -74,7 +75,7 @@ class PurchaseReceiptAvailabilityTest extends TestCase
         $keys = array_keys($export['columns']);
         $rows = iterator_to_array($export['rows']);
 
-        self::assertSame(['order_no', 'supplier', 'status', 'ordered_on', 'expected_on', 'created_at'], $keys);
+        self::assertSame(['order_no', 'reference_no', 'supplier', 'status', 'ordered_on', 'expected_on', 'created_at'], $keys);
         self::assertCount(count($expected), $rows);
         foreach ($rows as $row) {
             self::assertCount(count($keys), $row);
@@ -121,7 +122,7 @@ class PurchaseReceiptAvailabilityTest extends TestCase
     private function actor(): User
     {
         $actor = $this->createMock(User::class);
-        $actor->method('hasPermissionCode')->willReturn(true);
+        $actor->method('hasPermissionCode')->willReturnCallback(static fn (string $code): bool => $code === 'purchases.view');
         $actor->method('currentLocationId')->willReturn(0);
 
         return $actor;

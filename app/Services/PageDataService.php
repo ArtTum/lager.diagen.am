@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Branch;
+use App\Models\PurchaseOrder;
 use App\Models\Supplier;
 use App\Models\User;
 use App\Repositories\PageDataRepository;
@@ -18,7 +19,22 @@ class PageDataService
     public function page(string $name, int $location, array $filters, User $actor): array
     {
         [$columns, $query] = $this->filteredDefinition($name, $location, $filters, $actor);
+        $canDelete = $name === 'purchases' && $actor->hasPermissionCode('purchases.delete');
+        $canDiscard = $name === 'purchases' && $actor->hasPermissionCode('purchases.edit');
+        if ($canDiscard) {
+            $query->addSelect('purchase_orders.created_by');
+        }
         $rows = $query->paginate(min(max((int) ($filters['per_page'] ?? 15), 5), 100))->withQueryString();
+        if ($canDelete || $canDiscard) {
+            $canApprove = $canDiscard && $actor->hasPermissionCode('purchases.approve');
+            $orders = $rows->getCollection()->loadExists(PurchaseOrder::RECEIPT_ACTIVITY_RELATIONS);
+            foreach ($orders as $order) {
+                $safeToDelete = $order->canBeDeleted();
+                $order->setAttribute('can_delete', $canDelete && $safeToDelete);
+                $order->setAttribute('can_discard', $canDiscard && $safeToDelete && $order->canDiscardPending((int) $actor->id, $canApprove));
+                $order->makeHidden('created_by');
+            }
+        }
         $data = $rows->items();
         if ($name === 'audit' && ! $actor->hasPermissionCode('purchases.view')) {
             foreach ($data as $row) {
@@ -51,10 +67,10 @@ class PageDataService
                     $values = [];
                     foreach (array_keys($columns) as $key) {
                         $value = $row->{$key} ?? null;
-                        if ($name === 'audit' && ! $showCosts && in_array($key, ['before_data', 'after_data'], true)) {
+                        if ($name === 'audit' && in_array($key, ['before_data', 'after_data'], true)) {
                             $decoded = is_array($value) ? $value : json_decode((string) $value, true);
                             if (is_array($decoded)) {
-                                $value = json_encode($this->redactAuditFields($decoded), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                                $value = json_encode($showCosts ? $decoded : $this->redactAuditFields($decoded), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                             }
                         }
                         $values[] = $this->exportValue($name, $key, $value);

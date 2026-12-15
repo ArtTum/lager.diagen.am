@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -16,6 +17,18 @@ class InventoryLine extends Model
     protected function casts(): array
     {
         return ['expected_qty' => 'decimal:3', 'counted_qty' => 'decimal:3', 'counted_expires_on' => 'date', 'counted_unit_cost' => 'decimal:2'];
+    }
+
+    public function scopeWithSavedCount(Builder $query): Builder
+    {
+        return $query->where(fn (Builder $line) => $line
+            ->whereNotNull('counted_qty')
+            ->orWhere('difference_reason', '<>', '')
+            ->orWhere('counted_lot_no', '<>', '')
+            ->orWhereNotNull('counted_expires_on')
+            ->orWhereNotNull('counted_supplier_id')
+            ->orWhere('counted_bin_location', '<>', '')
+            ->orWhereNotNull('counted_unit_cost'));
     }
 
     public function session(): BelongsTo

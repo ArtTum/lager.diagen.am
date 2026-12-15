@@ -19,9 +19,15 @@ class InventoryService
     public function index(User $actor, array $filters): array
     {
         $location = (int) $actor->currentLocationId();
-        $query = $this->inventory->listQuery($location, trim((string) ($filters['search'] ?? '')));
+        $canDiscard = $actor->hasPermissionCode('inventory.create');
+        $query = $this->inventory->listQuery($location, trim((string) ($filters['search'] ?? '')), $canDiscard);
         $this->applyListFilters($query, $filters);
         $rows = $query->paginate(min(max((int) ($filters['per_page'] ?? 15), 5), 100));
+        foreach ($rows as $session) {
+            $session->setAttribute('can_discard', $canDiscard && (int) $session->started_by === (int) $actor->id
+                && $this->isOpenDraft($session) && ! $session->has_saved_counts);
+            $session->makeHidden('has_saved_counts');
+        }
 
         return ['data' => $rows->items(), 'locations' => $this->inventory->activeLocations($location), 'pagination' => ['current_page' => $rows->currentPage(), 'last_page' => $rows->lastPage(), 'per_page' => $rows->perPage(), 'total' => $rows->total()]];
     }
@@ -62,7 +68,6 @@ class InventoryService
         if (! $actor->hasPermissionCode('purchases.view')) {
             foreach ($session->lines as $line) {
                 $line->makeHidden('counted_unit_cost');
-                $line->product?->makeHidden('purchase_price');
             }
         }
 
@@ -186,6 +191,26 @@ class InventoryService
         });
     }
 
+    public function discard(User $actor, string $ip, int $sessionId): void
+    {
+        abort_unless($actor->hasPermissionCode('inventory.view') && $actor->hasPermissionCode('inventory.create'), 403);
+
+        DB::transaction(function () use ($actor, $ip, $sessionId): void {
+            $session = $this->inventory->lockSession($sessionId);
+            abort_unless($session, 404, 'Գույքագրումը չի գտնվել։');
+            $location = (int) $session->location_id;
+            $this->assertLocation($actor, $location);
+            abort_unless((int) $session->started_by === (int) $actor->id, 403, 'Կարող եք ջնջել միայն ձեր սկսած գույքագրումը։');
+            abort_unless($this->isOpenDraft($session) && ! $session->lines()->withSavedCount()->exists()
+                && ! $this->inventory->hasStockMovements($session), 409, 'Հնարավոր է ջնջել միայն չլրացված բաց գույքագրումը։');
+
+            $number = $session->inventory_no;
+            $lineCount = $this->inventory->deleteDraft($session);
+            $this->stock->audit((int) $actor->id, 'Դատարկ գույքագրումը ջնջվեց', 'inventory_sessions', $sessionId,
+                ['inventory_no' => $number, 'location_id' => $location, 'line_count' => $lineCount], null, $ip);
+        });
+    }
+
     public function approve(User $actor, string $ip, int $sessionId): InventorySession
     {
         return DB::transaction(function () use ($actor, $ip, $sessionId): InventorySession {
@@ -247,7 +272,7 @@ class InventoryService
                         'product_id' => $line->product_id, 'location_id' => $session->location_id,
                         'lot_no' => $lotNo ?: 'INV-'.$session->inventory_no, 'expires_on' => $expiry,
                         'received_on' => now()->toDateString(), 'supplier_id' => $line->counted_supplier_id,
-                        'unit_cost' => $line->counted_unit_cost ?? $line->product->purchase_price,
+                        'unit_cost' => $line->counted_unit_cost ?? 0,
                         'bin_location' => $line->counted_bin_location, 'qty' => $count,
                     ]);
                     $this->inventory->linkLineToLot($line, (int) $lot->id);
@@ -271,6 +296,11 @@ class InventoryService
 
             return $this->inventory->sessionWithLineCount($session);
         });
+    }
+
+    private function isOpenDraft(InventorySession $session): bool
+    {
+        return $session->status === 'open' && $session->approved_by === null && $session->closed_at === null;
     }
 
     private function assertLocation(User $actor, int $location): void

@@ -181,6 +181,7 @@ class PurchasingWorkflowTest extends TestCase
         });
         Schema::create('purchase_orders', function ($table): void {
             $table->id();
+            $table->string('reference_no', 100)->nullable();
             $table->string('order_no');
             $table->unsignedBigInteger('supplier_id');
             $table->string('status');

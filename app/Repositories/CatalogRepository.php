@@ -22,7 +22,7 @@ class CatalogRepository
         return AuditLog::query()->create($attributes);
     }
 
-    public function options(string $kind, bool $includeCosts = false, bool $includeSuppliers = true): array
+    public function options(string $kind, bool $includeSuppliers): array
     {
         return [
             'categories' => Category::query()->orderBy('name')->get(['id', 'name', 'parent_id']),
@@ -31,9 +31,7 @@ class CatalogRepository
             'roles' => Role::query()->orderBy('title')->get(['id', 'title', 'name']),
             'permissions' => $kind === 'roles' ? Permission::query()->orderBy('module')->orderBy('title')->get(['code', 'title', 'module']) : [],
             'products' => in_array($kind, ['products', 'transfers', 'requests', 'stock'], true)
-                ? Product::query()->where('active', true)->orderBy('name')->get($includeCosts
-                    ? ['id', 'code', 'name', 'unit', 'purchase_price', 'expiry_control']
-                    : ['id', 'code', 'name', 'unit', 'expiry_control']) : [],
+                ? Product::query()->where('active', true)->orderBy('name')->get(['id', 'code', 'name', 'unit', 'expiry_control']) : [],
         ];
     }
 

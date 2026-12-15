@@ -89,6 +89,33 @@ function mount(definition, router) {
     return { root, unmount() { app.unmount(); root.remove(); } };
 }
 
+test('product creation requires MIN while MAX can be left blank', async () => {
+    const saved = [];
+    const view = await mountView('views/CatalogTable.vue', '/products', {
+        async get(endpoint) { return endpoint.startsWith('pages/') ? list([]) : { data: { data: { categories: [], suppliers: [] } } }; },
+        async post(endpoint, payload) { saved.push({ endpoint, payload }); return { data: {} }; },
+    }, { permissions: { 'products.view': true, 'products.create': true, 'purchases.view': true } });
+    try {
+        await settle();
+        view.root.querySelector('.primary-button').click(); await settle();
+        const form = view.root.querySelector('form.modal-card');
+        const field = (label) => [...form.querySelectorAll('label.form-field')].find((item) => item.textContent.includes(label)).querySelector('input');
+        assert.equal(field('(MIN)').required, true);
+        assert.equal(field('(MAX)').required, false);
+        assert.equal(field('(MAX)').value, '');
+        change(field('Ապրանքի անվանում'), 'New product');
+        change(field('(MIN)'), '');
+        assert.equal(form.checkValidity(), false);
+        change(field('(MIN)'), '5');
+        assert.equal(form.checkValidity(), true);
+        submit(form); await settle();
+        assert.equal(saved.length, 1);
+        assert.equal(saved[0].endpoint, 'catalog/products');
+        assert.equal(saved[0].payload.min_qty, 5);
+        assert.equal(saved[0].payload.max_qty, '');
+    } finally { view.unmount(); }
+});
+
 test('all creation forms close from cancel and X without submitting incomplete fields', async () => {
     for (const module of ['products', 'branches', 'users', 'roles', 'categories', 'suppliers', 'transfers', 'returns', 'purchases', 'receipts', 'requests', 'inventory', 'stock']) {
         for (const dismiss of ['cancel', 'x']) {
@@ -492,15 +519,30 @@ test('purchase and receipt saves from a previous account cannot close or overwri
     }
 });
 
-test('purchase PDF controls download pending and approved orders without requiring write permissions', async () => {
-    const downloads = [], requests = [], revoked = [];
+function pdfPreviewWindow() {
+    return {
+        closed: false, document: { body: {} }, opener: {},
+        location: { replace(url) { this.url = url; } },
+        close() { this.closed = true; },
+    };
+}
+
+test('purchase PDF controls preview orders in separate tabs without downloading or requiring write permissions', async () => {
+    const previews = [], requests = [], revoked = [], releaseChecks = new Map();
     const createUrl = URL.createObjectURL, revokeUrl = URL.revokeObjectURL;
     const click = dom.window.HTMLAnchorElement.prototype.click;
-    const setTimeout = window.setTimeout;
-    URL.createObjectURL = () => 'blob:purchase-pdf';
+    const { open, setInterval, clearInterval } = window;
+    URL.createObjectURL = () => `blob:purchase-pdf-${previews.length}`;
     URL.revokeObjectURL = (url) => revoked.push(url);
-    dom.window.HTMLAnchorElement.prototype.click = function () { downloads.push({ filename: this.download, href: this.href }); };
-    window.setTimeout = (callback) => { callback(); return 0; };
+    dom.window.HTMLAnchorElement.prototype.click = () => assert.fail('Opening a preview must not trigger a download');
+    window.open = (url, target) => {
+        assert.deepEqual([url, target], ['about:blank', '_blank']);
+        const preview = pdfPreviewWindow();
+        previews.push(preview);
+        return preview;
+    };
+    window.setInterval = (callback) => { releaseChecks.set(previews.length, callback); return previews.length; };
+    window.clearInterval = (id) => releaseChecks.delete(id);
     const records = ['pending', 'approved', 'cancelled'].map((status, index) => ({ id: index + 1, order_no: `ՊԱՏ-${index + 1}`, status }));
     const view = await mountView('views/purchasing/Index.vue', '/purchases', {
         async get(endpoint, config) {
@@ -516,20 +558,29 @@ test('purchase PDF controls download pending and approved orders without requiri
         for (const button of buttons) { button.click(); await settle(); }
         assert.deepEqual(requests.map(({ endpoint }) => endpoint), ['purchases/1/pdf', 'purchases/2/pdf', 'purchases/3/pdf']);
         assert.ok(requests.every(({ config }) => config.responseType === 'blob'));
-        assert.deepEqual(downloads.map(({ filename }) => filename), ['ՊԱՏ-1.pdf', 'ՊԱՏ-2.pdf', 'ՊԱՏ-3.pdf']);
-        assert.equal(revoked.length, 3);
+        assert.deepEqual(previews.map(({ location }) => location.url), ['blob:purchase-pdf-1', 'blob:purchase-pdf-2', 'blob:purchase-pdf-3']);
+        assert.ok(previews.every(({ opener }) => opener === null));
+        for (const check of releaseChecks.values()) check();
+        assert.deepEqual(revoked, [], 'The browser can still save an open document');
+        previews[0].close();
+        releaseChecks.get(1)();
+        assert.deepEqual(revoked, ['blob:purchase-pdf-1']);
+        assert.equal(releaseChecks.has(1), false);
     } finally {
         view.unmount(); URL.createObjectURL = createUrl; URL.revokeObjectURL = revokeUrl;
-        dom.window.HTMLAnchorElement.prototype.click = click; window.setTimeout = setTimeout;
+        dom.window.HTMLAnchorElement.prototype.click = click;
+        Object.assign(window, { open, setInterval, clearInterval });
     }
 });
 
-test('purchase PDF responses cannot download after account or permission changes', async () => {
-    const createUrl = URL.createObjectURL;
-    URL.createObjectURL = () => assert.fail('an old account PDF must not be downloaded');
+test('purchase PDF responses cannot open after account or permission changes', async () => {
+    const createUrl = URL.createObjectURL, open = window.open;
+    URL.createObjectURL = () => assert.fail('An old account PDF must not be shown');
     try {
         for (const revoke of [false, true]) {
             const pending = deferred();
+            const preview = pdfPreviewWindow();
+            window.open = () => preview;
             const user = { id: 7, permissions: { 'purchases.view': true } };
             const view = await mountView('views/purchasing/Index.vue', '/purchases', {
                 get: (endpoint) => endpoint === 'pages/purchases' ? Promise.resolve(list([{ id: 1, order_no: 'OLD' }])) : pending.promise,
@@ -539,14 +590,17 @@ test('purchase PDF responses cannot download after account or permission changes
                 button.click(); await settle(); assert.equal(button.disabled, true);
                 window.dispatchEvent(new CustomEvent('lager:user', { detail: revoke ? { ...user, permissions: {} } : { ...user, id: 8 } })); await settle();
                 pending.resolve({ data: new Blob(['%PDF-old']) }); await settle();
+                assert.equal(preview.closed, true);
                 assert.equal(view.root.querySelector('.alert-error'), null);
                 assert.equal(view.root.querySelector('.purchase-pdf-button')?.disabled ?? false, false);
             } finally { view.unmount(); }
         }
-    } finally { URL.createObjectURL = createUrl; }
+    } finally { URL.createObjectURL = createUrl; window.open = open; }
 });
 
-test('purchase PDF download errors show the server message from a JSON blob', async () => {
+test('purchase PDF preview errors close the blank tab and show the server message', async () => {
+    const open = window.open, preview = pdfPreviewWindow();
+    window.open = () => preview;
     const view = await mountView('views/purchasing/Index.vue', '/purchases', {
         async get(endpoint) {
             if (endpoint === 'pages/purchases') return list([{ id: 1, order_no: 'ORDER' }]);
@@ -557,7 +611,23 @@ test('purchase PDF download errors show the server message from a JSON blob', as
         await settle(); view.root.querySelector('.purchase-pdf-button').click(); await settle();
         assert.match(view.root.querySelector('.alert-error').textContent, /Պատվերը չի գտնվել/);
         assert.equal(view.root.querySelector('.purchase-pdf-button').disabled, false);
-    } finally { view.unmount(); }
+        assert.equal(preview.closed, true);
+    } finally { view.unmount(); window.open = open; }
+});
+
+test('a blocked PDF tab is reported without fetching or downloading the document', async () => {
+    const open = window.open;
+    window.open = () => null;
+    const view = await mountView('views/purchasing/Index.vue', '/purchases', {
+        async get(endpoint) {
+            assert.equal(endpoint, 'pages/purchases');
+            return list([{ id: 1, order_no: 'ORDER' }]);
+        },
+    }, { id: 7, permissions: { 'purchases.view': true } });
+    try {
+        await settle(); view.root.querySelector('.purchase-pdf-button').click(); await settle();
+        assert.match(view.root.querySelector('.alert-error').textContent, /Թույլատրեք այս կայքի նոր ներդիրները/);
+    } finally { view.unmount(); window.open = open; }
 });
 
 test('purchase approvals revalidate current permission and pending status before posting', async () => {
@@ -604,6 +674,59 @@ test('a delayed purchase approval cannot close the next account confirmation or 
         assert.equal(current.querySelector('.primary-button').disabled, false);
         assert.equal(view.root.querySelector('.notice-success'), null);
         assert.deepEqual(writes, ['purchases/1/approve']);
+    } finally { view.unmount(); }
+});
+
+test('purchases can delete only eligible orders after confirming the order number', async () => {
+    let rows = [
+        { id: 1, order_no: 'UNRECEIVED', status: 'approved', can_delete: true },
+        { id: 2, order_no: 'PARTIALLY RECEIVED', status: 'approved', can_delete: false },
+    ];
+    const requests = [];
+    const view = await mountView('views/purchasing/Index.vue', '/purchases', {
+        async get() { return list(rows, { order_no: 'Order' }); },
+        async delete(endpoint, options) {
+            requests.push({ endpoint, options });
+            rows = rows.filter((row) => row.id !== 1);
+        },
+    }, { permissions: { 'purchases.view': true, 'purchases.delete': true } }, {
+        '@/components/DestructiveConfirmDialog.vue': component('components/DestructiveConfirmDialog.vue', { '@/components/AppIcon.vue': stub }),
+    });
+    try {
+        await settle();
+        const deleteButtons = view.root.querySelectorAll('.purchase-order-actions [aria-label="Ջնջել"]');
+        assert.equal(deleteButtons.length, 1);
+        deleteButtons[0].click(); await settle();
+        const dialog = () => document.querySelector('.destructive-confirm-card');
+        assert.equal(dialog().querySelector('.destructive-confirm-entity').textContent, 'UNRECEIVED');
+        dialog().querySelector('.secondary-button').click(); await settle();
+        assert.deepEqual(requests, []);
+
+        deleteButtons[0].click(); await settle();
+        dialog().querySelector('.destructive-confirm-submit').click(); await settle();
+        assert.deepEqual(requests, [{ endpoint: 'purchases/1', options: { data: { confirm: true } } }]);
+        assert.equal(dialog(), null);
+        assert.doesNotMatch(view.root.querySelector('tbody').textContent, /UNRECEIVED/);
+        assert.match(view.root.querySelector('tbody').textContent, /PARTIALLY RECEIVED/);
+    } finally { view.unmount(); }
+});
+
+test('a purchase editor can discard a pending order with the compact delete action', async () => {
+    const writes = [];
+    const view = await mountView('views/purchasing/Index.vue', '/purchases', {
+        async get() {
+            return list(writes.length ? [] : [{ id: 5, order_no: 'PENDING-ORDER', status: 'pending', can_discard: true }], { order_no: 'Order' });
+        },
+        async post(endpoint, body) { writes.push({ endpoint, body }); },
+    }, { permissions: { 'purchases.view': true, 'purchases.edit': true } }, {
+        '@/components/DestructiveConfirmDialog.vue': component('components/DestructiveConfirmDialog.vue', { '@/components/AppIcon.vue': stub }),
+    });
+    try {
+        await settle();
+        view.root.querySelector('.purchase-order-actions [aria-label="Ջնջել"]').click(); await settle();
+        document.querySelector('.destructive-confirm-submit').click(); await settle();
+        assert.deepEqual(writes, [{ endpoint: 'purchases/5/discard', body: { confirm: true } }]);
+        assert.doesNotMatch(view.root.querySelector('tbody').textContent, /PENDING-ORDER/);
     } finally { view.unmount(); }
 });
 

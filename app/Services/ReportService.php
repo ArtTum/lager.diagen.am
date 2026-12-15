@@ -57,7 +57,7 @@ class ReportService
             : $this->selectedBranch($filters['branch_id'] ?? null);
         $from = (string) ($filters['from'] ?? now()->startOfMonth()->toDateString());
         $to = (string) ($filters['to'] ?? now()->toDateString());
-        $columns = $this->columnsFor($type, $showCosts, $showSuppliers);
+        $columns = $this->columnsFor($type, $showCosts, $showSuppliers, isset($filters['supplier_id']));
         $query = $this->reports->query($type, $from, $to, $branchId, $filters);
         $rows = $query->paginate(min(max((int) ($filters['per_page'] ?? 15), 5), 100))->withQueryString();
 
@@ -104,7 +104,7 @@ class ReportService
             : $this->selectedBranch($filters['branch_id'] ?? null);
         $from = (string) ($filters['from'] ?? now()->startOfMonth()->toDateString());
         $to = (string) ($filters['to'] ?? now()->toDateString());
-        $columns = $this->columnsFor($type, $showCosts, $showSuppliers);
+        $columns = $this->columnsFor($type, $showCosts, $showSuppliers, isset($filters['supplier_id']));
         $query = $this->reports->query($type, $from, $to, $branchId, $filters);
         $keys = array_keys($columns);
 
@@ -172,14 +172,14 @@ class ReportService
     }
 
     /** @return array<string, string> */
-    private function columnsFor(string $type, bool $showCosts, bool $showSuppliers): array
+    private function columnsFor(string $type, bool $showCosts, bool $showSuppliers, bool $filteredBySupplier): array
     {
         $columns = match ($type) {
             'stock_by_location', 'central_stock', 'branch_stock', 'item_value', 'low_stock' => [
                 'branch_name' => 'Պահեստ', 'code' => 'Կոդ', 'product_name' => 'Ապրանք',
-                'category' => 'Ապրանքի տեսակ', 'supplier' => 'Մատակարար', 'unit' => 'Միավոր',
+                'category' => 'Ապրանքի տեսակ', 'supplier' => 'Մատակարարներ', 'unit' => 'Միավոր',
                 'quantity' => 'Փաստացի մնացորդ', 'reserved_quantity' => 'Պահուստավորված', 'free_quantity' => 'Ազատ մնացորդ',
-                'min_qty' => 'MIN', 'optimal_qty' => 'OPTIMAL', 'max_qty' => 'MAX',
+                'min_qty' => 'MIN', 'max_qty' => 'MAX',
                 'value' => 'Ընդհանուր արժեք',
             ],
             'receipts' => [
@@ -199,7 +199,7 @@ class ReportService
                 'used_qty' => 'Օգտագործված քանակ', 'average_unit_cost' => 'Միջին միավորի արժեք', 'used_cost' => 'Ընդհանուր արժեք',
             ],
             'supplier_purchases', 'purchases_by_period' => [
-                'document_no' => 'Պատվեր', 'happened_on' => 'Ամսաթիվ', 'status' => 'Կարգավիճակ', 'supplier' => 'Մատակարար',
+                'document_no' => 'Պատվեր', 'reference_no' => 'Ռեկվիզիտի համար', 'happened_on' => 'Ամսաթիվ', 'status' => 'Կարգավիճակ', 'supplier' => 'Մատակարար',
                 'code' => 'Կոդ', 'product_name' => 'Ապրանք', 'ordered_quantity' => 'Պատվիրված',
                 'received_quantity' => 'Ստացված', 'unit_cost' => 'Միավորի գին', 'value' => 'Ընդհանուր արժեք',
             ],
@@ -236,6 +236,10 @@ class ReportService
         }
         if (! $showSuppliers) {
             unset($columns['supplier']);
+        }
+        if ($filteredBySupplier) {
+            // Reservations belong to the product and location, regardless of supplier.
+            unset($columns['reserved_quantity'], $columns['free_quantity']);
         }
 
         return $columns;

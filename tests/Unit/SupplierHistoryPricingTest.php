@@ -27,7 +27,10 @@ class SupplierHistoryPricingTest extends TestCase
     public function test_supplier_product_history_shows_latest_received_price_only_to_financial_view(): void
     {
         DB::table('suppliers')->insert(['id' => 1, 'name' => 'Supplier A']);
-        DB::table('products')->insert(['id' => 1, 'code' => 'DIS-055', 'name' => 'Reagent', 'unit' => 'հատ', 'active' => true]);
+        DB::table('products')->insert([
+            ['id' => 1, 'code' => 'DIS-055', 'name' => 'Reagent', 'unit' => 'հատ', 'active' => true, 'supplier_id' => null],
+            ['id' => 2, 'code' => 'LEGACY', 'name' => 'Legacy link only', 'unit' => 'հատ', 'active' => true, 'supplier_id' => 1],
+        ]);
         DB::table('receipts')->insert([
             ['id' => 1, 'supplier_id' => 1, 'receipt_no' => 'REC-1', 'received_on' => '2026-08-01', 'received_by' => null],
             ['id' => 2, 'supplier_id' => 1, 'receipt_no' => 'REC-2', 'received_on' => '2026-09-01', 'received_by' => null],
@@ -41,6 +44,7 @@ class SupplierHistoryPricingTest extends TestCase
         $financial = $service->history(1, true, 0);
         $general = $service->history(1, false, 0);
 
+        self::assertSame([1], $financial['products']->pluck('id')->all());
         self::assertSame('2026-09-01', $financial['products']->first()->last_delivery_on);
         self::assertSame(125.0, (float) $financial['products']->first()->latest_unit_cost);
         self::assertTrue($financial['show_prices']);

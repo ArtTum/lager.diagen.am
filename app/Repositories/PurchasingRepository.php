@@ -14,7 +14,7 @@ use App\Models\Supplier;
 
 class PurchasingRepository
 {
-    public function options(bool $forReceipts): array
+    public function options(bool $forReceipts, ?int $approvalOrderId = null): array
     {
         $data = [
             'suppliers' => Supplier::query()->where('active', true)->orderBy('name')->get(['id', 'name']),
@@ -22,11 +22,14 @@ class PurchasingRepository
         ];
         if ($forReceipts) {
             $data['orders'] = PurchaseOrder::query()->with(['supplier', 'items' => fn ($query) => $query->with('product')->whereColumn('received_qty', '<', 'ordered_qty')])
-                ->where('status', 'approved')->whereHas('items', fn ($query) => $query->whereColumn('received_qty', '<', 'ordered_qty'))
+                ->where('status', $approvalOrderId === null ? 'approved' : 'pending')
+                ->when($approvalOrderId !== null, fn ($query) => $query->whereKey($approvalOrderId))
+                ->whereHas('items', fn ($query) => $query->whereColumn('received_qty', '<', 'ordered_qty'))
                 ->orderByDesc('id')->get()->map(static function (PurchaseOrder $order): array {
                     return [
                         'id' => $order->id,
                         'order_no' => $order->order_no,
+                        'reference_no' => $order->reference_no,
                         'supplier' => $order->supplier?->name,
                         'supplier_id' => $order->supplier_id,
                         'items' => $order->items->map(static fn (PurchaseOrderItem $item): array => [
@@ -46,6 +49,26 @@ class PurchasingRepository
         return Supplier::query()->whereKey($id)->where('active', true)->exists();
     }
 
+    public function receiptLots(PurchaseOrder $order): array
+    {
+        $products = $order->items()->whereColumn('received_qty', '<', 'ordered_qty')->select('product_id');
+
+        return StockLot::query()->where('location_id', 0)
+            ->whereIn('product_id', $products)
+            ->where(fn ($query) => $query->where('supplier_id', $order->supplier_id)->orWhereNull('supplier_id'))
+            ->select('product_id', 'lot_no', 'expires_on', 'supplier_id')->selectRaw('MAX(id) as id')
+            ->groupBy('product_id', 'lot_no', 'expires_on', 'supplier_id')
+            ->orderByRaw('(expires_on IS NULL), expires_on')->orderBy('lot_no')->orderByRaw('(supplier_id IS NULL)')
+            ->with('supplier:id,name')
+            ->get()->map(static fn (StockLot $lot): array => [
+                'id' => (int) $lot->id,
+                'product_id' => (int) $lot->product_id,
+                'lot_no' => $lot->lot_no,
+                'supplier' => $lot->supplier?->name,
+                'expires_on' => $lot->expires_on?->toDateString(),
+            ])->all();
+    }
+
     public function activeProduct(int $id): bool
     {
         return Product::query()->whereKey($id)->where('active', true)->exists();
@@ -60,7 +83,7 @@ class PurchasingRepository
     {
         foreach ($items as $line) {
             PurchaseOrderItem::query()->create(['purchase_order_id' => $orderId, 'product_id' => $line['product_id'],
-                'ordered_qty' => $line['qty'], 'received_qty' => 0, 'unit_cost' => $line['unit_cost']]);
+                'ordered_qty' => $line['qty'], 'received_qty' => 0, 'unit_cost' => $line['unit_cost'] ?? 0]);
         }
     }
 
@@ -72,6 +95,30 @@ class PurchasingRepository
     public function updateOrder(int $id, array $attributes): int
     {
         return PurchaseOrder::query()->whereKey($id)->update($attributes);
+    }
+
+    public function saveEditedItems(PurchaseOrder $order, array $updates, array $newItems): void
+    {
+        $order->items()->whereNotIn('id', array_keys($updates))->delete();
+        foreach ($updates as $id => $quantity) {
+            $order->items()->whereKey($id)->update(['ordered_qty' => $quantity]);
+        }
+        $this->createOrderItems((int) $order->id, $newItems);
+    }
+
+    public function receivedProductIds(PurchaseOrder $order): array
+    {
+        $lotProducts = $order->stockLots()->distinct()->pluck('product_id');
+        $receiptProducts = ReceiptItem::query()->whereHas('receipt', fn ($receipt) => $receipt->where('purchase_order_id', $order->id))
+            ->distinct()->pluck('product_id');
+
+        return $lotProducts->merge($receiptProducts)->map(static fn ($id) => (int) $id)->unique()->all();
+    }
+
+    public function deleteOrder(PurchaseOrder $order): void
+    {
+        $order->items()->delete();
+        $order->delete();
     }
 
     public function order(int $id): ?PurchaseOrder
@@ -100,6 +147,17 @@ class PurchasingRepository
     public function createReceipt(array $attributes): Receipt
     {
         return Receipt::query()->create($attributes);
+    }
+
+    public function receiptForDetails(int $id): Receipt
+    {
+        return Receipt::query()->with([
+            'supplier:id,name',
+            'purchaseOrder:id,order_no',
+            'items' => fn ($items) => $items->select('id', 'receipt_id', 'product_id', 'lot_id', 'qty')
+                ->with(['product:id,name,unit', 'lot:id,expires_on,bin_location'])
+                ->orderBy('id'),
+        ])->findOrFail($id, ['id', 'receipt_no', 'purchase_order_id', 'supplier_id', 'received_on', 'invoice_no', 'note']);
     }
 
     public function createReceiptItem(array $attributes): ReceiptItem

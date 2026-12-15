@@ -15,6 +15,7 @@ class StoreReceiptRequest extends FormRequest
     {
         return [
             'purchase_order_id' => ['required', 'integer', 'exists:purchase_orders,id'],
+            'approve_order' => ['sometimes', 'boolean'],
             'received_on' => ['required', 'date_format:Y-m-d'],
             'invoice_no' => ['nullable', 'string', 'max:100'],
             'contract_no' => ['nullable', 'string', 'max:100'],
@@ -26,7 +27,7 @@ class StoreReceiptRequest extends FormRequest
             // unreceived balance, so allowing repeated ids cannot bypass limits.
             'items.*.purchase_order_item_id' => ['required', 'integer', 'exists:purchase_order_items,id'],
             'items.*.qty' => ['required', 'numeric', 'decimal:0,3', 'gt:0', 'max:999999999'],
-            'items.*.lot_no' => ['required', 'string', 'max:100'],
+            'items.*.lot_no' => ['nullable', 'string', 'max:100'],
             'items.*.expires_on' => ['nullable', 'date_format:Y-m-d'],
             'items.*.bin_location' => ['nullable', 'string', 'max:100'],
         ];

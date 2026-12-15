@@ -105,7 +105,7 @@ class StockRequestRepository
             fn (Builder $query) => $query->where('active', true),
             fn (Builder $query) => $query->whereIn('id', $productIds),
         )
-            ->select(['id', 'optimal_qty'])
+            ->select(['id', 'min_qty'])
             ->addSelect([
                 'current_qty' => StockLot::query()->selectRaw('COALESCE(SUM(qty), 0)')
                     ->whereColumn('stock_lots.product_id', 'products.id')
@@ -124,7 +124,7 @@ class StockRequestRepository
             $current = (float) $product->current_qty;
             $suggestions[(int) $product->id] = [
                 'current' => $current,
-                'suggested' => max(0, (float) $product->optimal_qty - $current),
+                'suggested' => max(0, (float) $product->min_qty - $current),
                 'average' => (float) $product->consumed_qty / 3,
             ];
         }

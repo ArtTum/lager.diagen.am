@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\AuditLog;
 use App\Models\Branch;
 use App\Models\Category;
 use App\Models\Movement;
@@ -19,6 +20,7 @@ use App\Models\Supplier;
 use App\Models\User;
 use App\Services\PurchasingService;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -29,6 +31,7 @@ class PurchasingWorkflowApiTest extends TestCase
         parent::setUp();
 
         $this->createSchema();
+        (require database_path('migrations/2026_11_24_000001_add_reference_no_to_purchase_orders.php'))->up();
     }
 
     protected function tearDown(): void
@@ -79,22 +82,35 @@ class PurchasingWorkflowApiTest extends TestCase
             ->assertOk()
             ->assertJsonPath('message', 'Գնման պատվերը հաստատվեց։');
 
+        $this->postJson('/api/receipts', [
+            'purchase_order_id' => $orderId,
+            'received_on' => now()->toDateString(),
+            'items' => [['purchase_order_item_id' => $orderItemId, 'qty' => 1]],
+        ])->assertUnprocessable()->assertJsonValidationErrors('items');
+        self::assertSame(0, StockLot::query()->count());
+
         $receiptResponse = $this->postJson('/api/receipts', [
             'purchase_order_id' => $orderId,
             'received_on' => now()->toDateString(),
             'invoice_no' => 'QA-INV-1',
             'items' => [
                 ['purchase_order_item_id' => $orderItemId, 'qty' => 3, 'lot_no' => 'LOT-A', 'expires_on' => now()->addMonths(6)->toDateString()],
-                ['purchase_order_item_id' => $orderItemId, 'qty' => 2, 'lot_no' => 'LOT-B', 'expires_on' => now()->addMonths(12)->toDateString()],
+                ['purchase_order_item_id' => $orderItemId, 'qty' => 1, 'expires_on' => now()->addMonths(12)->toDateString()],
+                ['purchase_order_item_id' => $orderItemId, 'qty' => 1, 'lot_no' => null, 'expires_on' => now()->addMonths(18)->toDateString()],
             ],
         ]);
 
         $receiptResponse->assertCreated()->assertJsonPath('data.id', 1);
         self::assertSame('approved', PurchaseOrder::query()->findOrFail($orderId)->status);
         self::assertEquals(5.0, (float) PurchaseOrderItem::query()->findOrFail($orderItemId)->received_qty);
-        self::assertSame(['LOT-A', 'LOT-B'], StockLot::query()->orderBy('id')->pluck('lot_no')->all());
-        self::assertSame(2, ReceiptItem::query()->count());
-        self::assertSame(2, Movement::query()->count());
+        $lots = StockLot::query()->orderBy('id')->pluck('lot_no')->all();
+        self::assertCount(3, $lots);
+        self::assertSame('LOT-A', $lots[0]);
+        self::assertStringStartsWith('AUTO-', $lots[1]);
+        self::assertStringStartsWith('AUTO-', $lots[2]);
+        self::assertNotSame($lots[1], $lots[2]);
+        self::assertSame(3, ReceiptItem::query()->count());
+        self::assertSame(3, Movement::query()->count());
 
         $this->postJson('/api/receipts', [
             'purchase_order_id' => $orderId,
@@ -102,14 +118,35 @@ class PurchasingWorkflowApiTest extends TestCase
             'items' => [[
                 'purchase_order_item_id' => $orderItemId,
                 'qty' => 0.001,
-                'lot_no' => 'LOT-EXCESS',
                 'expires_on' => now()->addMonths(6)->toDateString(),
             ]],
         ])->assertUnprocessable()->assertJsonValidationErrors('items');
 
         self::assertSame(1, Receipt::query()->where('purchase_order_id', $orderId)->count());
-        self::assertSame(2, StockLot::query()->count());
-        self::assertSame(2, Movement::query()->count());
+        self::assertSame(3, StockLot::query()->count());
+        self::assertSame(3, Movement::query()->count());
+
+        $url = '/api/receipts/'.$receiptResponse->json('data.id');
+        $viewer = $this->persistedActor($central, 'receipt-viewer', 'receipt-viewer@example.test', ['receipts.view']);
+        $unauthorized = $this->persistedActor($central, 'order-viewer', 'order-viewer@example.test', ['purchases.view']);
+        $this->actingAs($unauthorized, 'sanctum')->getJson($url)->assertForbidden();
+        $lot = StockLot::query()->orderBy('id')->firstOrFail();
+        $lot->update(['qty' => 0, 'bin_location' => 'A-02']);
+        $count = AuditLog::query()->count();
+        $this->actingAs($viewer, 'sanctum')->getJson($url)->assertOk()
+            ->assertJsonPath('data.receipt_no', $receiptResponse->json('data.receipt_no'))
+            ->assertJsonPath('data.supplier', $supplier->name)
+            ->assertJsonPath('data.order_no', $orderResponse->json('data.order_no'))
+            ->assertJsonPath('data.invoice_no', 'QA-INV-1')
+            ->assertJsonCount(3, 'data.items')
+            ->assertJsonPath('data.items.0.name', $product->name)
+            ->assertJsonPath('data.items.0.unit', 'հատ')
+            ->assertJsonPath('data.items.0.qty', '3.000')
+            ->assertJsonPath('data.items.0.expires_on', $lot->expires_on->toDateString())
+            ->assertJsonPath('data.items.0.bin_location', 'A-02')
+            ->assertJsonMissingPath('data.items.0.unit_cost');
+        $this->getJson('/api/receipts/999999')->assertNotFound();
+        self::assertSame($count, AuditLog::query()->count());
     }
 
     public function test_receipt_options_offer_only_approved_orders_with_outstanding_items(): void
@@ -200,19 +237,21 @@ class PurchasingWorkflowApiTest extends TestCase
         $branch = Branch::query()->create(['name' => 'Erebuni', 'code' => 'EREB', 'active' => true]);
         $category = Category::query()->create(['name' => 'Reagents']);
         $supplier = Supplier::query()->create(['name' => 'Verified QA supplier', 'active' => true]);
-        $product = Product::query()->create([
-            'code' => 'E2E-LOT-001', 'name' => 'Lifecycle reagent', 'unit' => 'հատ', 'purchase_price' => 100,
-            'category_id' => $category->id, 'supplier_id' => $supplier->id, 'min_qty' => 0, 'optimal_qty' => 5, 'max_qty' => 20,
-            'lot_control' => true, 'expiry_control' => true, 'active' => true,
-        ]);
         $admin = $this->persistedActor($central, 'admin', 'lifecycle-admin@example.test', [
-            'purchases.create', 'purchases.approve', 'receipts.create', 'requests.view', 'requests.approve', 'requests.edit', 'reports.view',
+            'products.view', 'products.create', 'purchases.view', 'purchases.create', 'purchases.approve', 'receipts.create',
+            'requests.view', 'requests.approve', 'requests.edit', 'reports.view',
         ]);
         $branchUser = $this->persistedActor($branch, 'branch', 'lifecycle-branch@example.test', [
             'requests.create', 'requests.view', 'requests.edit', 'stock.create',
         ]);
 
         $this->actingAs($admin, 'sanctum');
+        $productId = $this->postJson('/api/catalog/products', [
+            'name' => 'Lifecycle reagent', 'unit' => 'հատ', 'category_id' => $category->id, 'min_qty' => 0, 'max_qty' => 20,
+            'lot_control' => true, 'expiry_control' => true, 'active' => true,
+        ])->assertCreated()->assertJsonPath('data.supplier_id', null)->json('data.id');
+        $product = Product::query()->findOrFail($productId);
+        self::assertNull($product->code);
         $order = $this->postJson('/api/purchases', [
             'supplier_id' => $supplier->id, 'ordered_on' => now()->toDateString(),
             'items' => [['product_id' => $product->id, 'qty' => 5, 'unit_cost' => 100]],
@@ -276,6 +315,22 @@ class PurchasingWorkflowApiTest extends TestCase
         $reported = collect($report->json('data'))->keyBy('branch_name');
         self::assertEquals(2.0, (float) $reported['Կենտրոնական պահեստ']['quantity']);
         self::assertEquals(2.0, (float) $reported['Erebuni']['quantity']);
+
+        $anotherSupplier = Supplier::query()->create(['name' => 'Second supplier', 'active' => true]);
+        $secondOrder = $this->postJson('/api/purchases', [
+            'supplier_id' => $anotherSupplier->id, 'ordered_on' => now()->toDateString(),
+            'items' => [['product_id' => $product->id, 'qty' => 2, 'unit_cost' => 125]],
+        ])->assertCreated()->json('data.id');
+        $secondItem = PurchaseOrderItem::query()->where('purchase_order_id', $secondOrder)->sole();
+        $this->postJson("/api/purchases/{$secondOrder}/approve")->assertOk();
+        $this->postJson('/api/receipts', [
+            'purchase_order_id' => $secondOrder, 'received_on' => now()->toDateString(),
+            'items' => [['purchase_order_item_id' => $secondItem->id, 'qty' => 2, 'lot_no' => 'E2E-LOT-B', 'expires_on' => now()->addMonths(8)->toDateString()]],
+        ])->assertCreated();
+        $this->assertDatabaseHas('stock_lots', ['product_id' => $product->id, 'supplier_id' => $anotherSupplier->id, 'lot_no' => 'E2E-LOT-B', 'unit_cost' => 125]);
+        $this->getJson('/api/reports?report_type=central_stock&supplier_id='.$anotherSupplier->id)
+            ->assertOk()->assertJsonPath('data.0.supplier', $anotherSupplier->name)
+            ->assertJsonMissingPath('columns.reserved_quantity');
     }
 
     public function test_branch_role_cannot_approve_a_purchase_through_the_api_even_if_granted(): void
@@ -338,12 +393,17 @@ class PurchasingWorkflowApiTest extends TestCase
         self::assertSame('10.99', $document['lines'][0]['unit_cost']);
         self::assertNull($document['lines'][1]['code']);
         self::assertSame('10.10.2026', $document['ordered_on']);
+        self::assertSame('00042/Ա', $document['reference_no']);
         self::assertNull($document['expected_on']);
         self::assertSame('Սպասում է հաստատման', $document['status']);
         self::assertSame('12345678', $document['supplier']['tax_id']);
         self::assertSame('Երևան, Կոմիտաս 12', $document['supplier']['address']);
         self::assertSame('PDF buyer', $document['creator']);
         self::assertSame("Առաքել կենտրոնական պահեստ։\n<test> & տվյալներ", $document['note']);
+        $this->getJson('/api/pages/purchases?search='.rawurlencode('00042/Ա'))
+            ->assertOk()->assertJsonPath('data.0.reference_no', '00042/Ա')->assertJsonPath('pagination.total', 1);
+        $export = $this->getJson('/api/pages/purchases/export?format=csv')->assertOk();
+        self::assertStringContainsString('00042/Ա', $export->streamedContent());
         $this->getJson("/api/purchases/{$orderId}/pdf")->assertOk();
     }
 
@@ -362,10 +422,283 @@ class PurchasingWorkflowApiTest extends TestCase
         $this->actingAs($actor->fresh(), 'sanctum')->getJson("/api/purchases/{$orderId}/pdf")->assertUnauthorized();
     }
 
-    private function documentOrder(): array
+    public function test_approved_purchase_order_without_receipts_can_be_deleted_after_confirmation_and_is_audited(): void
+    {
+        [$approver, $orderId] = $this->documentOrder();
+        $url = "/api/purchases/{$orderId}";
+        $this->actingAs($approver, 'sanctum')->postJson("{$url}/approve")->assertOk();
+        $this->deleteJson($url, ['confirm' => true])->assertForbidden();
+
+        $deleter = $this->persistedActor($approver->branch, 'purchase-deleter', 'purchase-deleter@example.test', ['purchases.view', 'purchases.delete']);
+        $this->actingAs($deleter, 'sanctum');
+        $this->getJson('/api/pages/purchases')->assertOk()->assertJsonPath('data.0.can_delete', true);
+        $this->deleteJson($url)->assertUnprocessable()->assertJsonValidationErrors('confirm');
+        $this->assertDatabaseHas('purchase_orders', ['id' => $orderId]);
+
+        $this->deleteJson($url, ['confirm' => true])->assertOk();
+        $this->assertDatabaseMissing('purchase_orders', ['id' => $orderId]);
+        $this->assertDatabaseMissing('purchase_order_items', ['purchase_order_id' => $orderId]);
+        $audit = AuditLog::query()->where('action', 'Գնման պատվերի ջնջում')->sole();
+        self::assertSame($orderId, (int) $audit->entity_id);
+        self::assertSame('approved', $audit->before_data['status']);
+        self::assertCount(2, $audit->before_data['items']);
+    }
+
+    public function test_partial_receipt_after_the_list_was_loaded_blocks_purchase_order_deletion(): void
+    {
+        [$approver, $orderId] = $this->documentOrder();
+        $url = "/api/purchases/{$orderId}";
+        $this->actingAs($approver, 'sanctum')->postJson("{$url}/approve")->assertOk();
+        $receiver = $this->persistedActor($approver->branch, 'receiver', 'receiver@example.test', ['purchases.view', 'purchases.delete', 'receipts.create']);
+        $this->actingAs($receiver, 'sanctum')->getJson('/api/pages/purchases')->assertOk()->assertJsonPath('data.0.can_delete', true);
+
+        $itemId = PurchaseOrderItem::query()->where('purchase_order_id', $orderId)->orderBy('id')->firstOrFail()->id;
+        $this->postJson('/api/receipts', [
+            'purchase_order_id' => $orderId, 'received_on' => now()->toDateString(),
+            'items' => [['purchase_order_item_id' => $itemId, 'qty' => 1, 'lot_no' => 'PARTIAL-RECEIPT']],
+        ])->assertCreated();
+
+        $this->deleteJson($url, ['confirm' => true])->assertConflict();
+        $this->getJson('/api/pages/purchases')->assertOk()
+            ->assertJsonPath('data.0.has_remaining_items', true)
+            ->assertJsonPath('data.0.can_delete', false);
+        $this->assertDatabaseHas('purchase_orders', ['id' => $orderId]);
+        $this->assertDatabaseHas('receipts', ['purchase_order_id' => $orderId]);
+        $this->assertDatabaseHas('stock_lots', ['purchase_order_id' => $orderId, 'qty' => 1]);
+    }
+
+    public function test_a_pending_order_can_be_approved_and_received_atomically(): void
+    {
+        [$creator, $orderId] = $this->documentOrder();
+        $itemId = PurchaseOrderItem::query()->where('purchase_order_id', $orderId)->orderBy('id')->firstOrFail()->id;
+        $options = '/api/purchasing/receipts/options';
+        $approvalOptions = "{$options}?approval_order_id={$orderId}";
+        $receipt = [
+            'purchase_order_id' => $orderId, 'approve_order' => true, 'received_on' => now()->toDateString(),
+            'items' => [
+                ['purchase_order_item_id' => $itemId, 'qty' => 1, 'lot_no' => ''],
+                ['purchase_order_item_id' => $itemId, 'qty' => 0.5],
+                ['purchase_order_item_id' => $itemId, 'qty' => 0.25, 'lot_no' => 'SUPPLIER-LOT'],
+            ],
+        ];
+
+        $receiver = $this->persistedActor($creator->branch, 'receiver', 'receiver@example.test', ['receipts.view', 'receipts.create']);
+        $this->actingAs($receiver, 'sanctum')->getJson($approvalOptions)->assertForbidden();
+        $this->postJson('/api/receipts', $receipt)->assertForbidden();
+
+        $approver = $this->persistedActor($creator->branch, 'purchase-receiver', 'purchase-receiver@example.test', [
+            'purchases.view', 'purchases.approve', 'receipts.view', 'receipts.create',
+        ]);
+        $this->actingAs($approver, 'sanctum')->getJson($options)->assertOk()->assertJsonCount(0, 'data.orders');
+        $this->getJson($approvalOptions)->assertOk()->assertJsonPath('data.orders.0.id', $orderId);
+
+        DB::unprepared("CREATE TRIGGER reject_combined_receipt BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'Test receipt write failure'); END");
+        $this->postJson('/api/receipts', $receipt)->assertServerError();
+        DB::unprepared('DROP TRIGGER reject_combined_receipt');
+        $this->assertDatabaseHas('purchase_orders', ['id' => $orderId, 'status' => 'pending', 'approved_by' => null]);
+        $this->assertDatabaseMissing('audit_logs', ['action' => 'Գնման պատվերը հաստատվեց', 'entity_id' => $orderId]);
+
+        $this->postJson('/api/receipts', $receipt)->assertCreated();
+        $this->assertDatabaseHas('purchase_orders', ['id' => $orderId, 'status' => 'approved', 'approved_by' => $approver->id]);
+        $this->assertDatabaseHas('stock_lots', ['purchase_order_id' => $orderId, 'location_id' => 0, 'qty' => 1]);
+        $this->assertDatabaseHas('purchase_order_items', ['id' => $itemId, 'received_qty' => 1.75]);
+        $this->assertDatabaseHas('movements', ['type' => 'receipt', 'qty' => 1]);
+        $lotNumbers = StockLot::query()->where('purchase_order_id', $orderId)->orderBy('id')->pluck('lot_no')->all();
+        self::assertCount(3, $lotNumbers);
+        self::assertStringStartsWith('AUTO-', $lotNumbers[0]);
+        self::assertStringStartsWith('AUTO-', $lotNumbers[1]);
+        self::assertNotSame($lotNumbers[0], $lotNumbers[1]);
+        self::assertSame('SUPPLIER-LOT', $lotNumbers[2]);
+
+        $this->postJson('/api/receipts', [...$receipt, 'approve_order' => false])
+            ->assertUnprocessable()->assertJsonValidationErrors('items');
+        $this->postJson('/api/receipts', $receipt)->assertConflict();
+        $this->assertDatabaseCount('receipts', 1);
+        $this->getJson($options)->assertOk()->assertJsonPath('data.orders.0.id', $orderId);
+    }
+
+    public function test_purchase_order_items_default_blank_or_omitted_prices_to_zero(): void
+    {
+        [$buyer, $existingOrderId] = $this->documentOrder();
+        $existingOrder = PurchaseOrder::query()->findOrFail($existingOrderId);
+        [$firstProduct, $secondProduct] = $existingOrder->items()->orderBy('id')->pluck('product_id')->all();
+
+        $created = $this->actingAs($buyer, 'sanctum')->postJson('/api/purchases', [
+            'supplier_id' => $existingOrder->supplier_id,
+            'ordered_on' => now()->toDateString(),
+            'items' => [
+                ['product_id' => $firstProduct, 'qty' => 2],
+                ['product_id' => $secondProduct, 'qty' => 3, 'unit_cost' => ''],
+            ],
+        ])->assertCreated();
+
+        $items = PurchaseOrderItem::query()->where('purchase_order_id', $created->json('data.id'))->orderBy('id')->get();
+        self::assertSame(['0.00', '0.00'], $items->pluck('unit_cost')->all());
+        self::assertSame(['2.000', '3.000'], $items->pluck('ordered_qty')->all());
+    }
+
+    public function test_approved_order_edit_adds_receivable_products_without_changing_existing_receipts(): void
+    {
+        [$creator, $orderId] = $this->documentOrder();
+        $editor = $this->persistedActor($creator->branch, 'order-editor', 'order-editor@example.test', [
+            'purchases.view', 'purchases.edit', 'purchases.approve', 'receipts.view', 'receipts.create',
+        ]);
+        $url = "/api/purchases/{$orderId}";
+        $this->actingAs($editor, 'sanctum')->postJson("{$url}/approve")->assertOk();
+        $receivedItem = PurchaseOrderItem::query()->where('purchase_order_id', $orderId)->orderBy('id')->firstOrFail();
+        $receipt = [
+            'purchase_order_id' => $orderId, 'received_on' => now()->toDateString(),
+            'items' => [['purchase_order_item_id' => $receivedItem->id, 'qty' => 1, 'lot_no' => 'ORIGINAL-LOT']],
+        ];
+        $this->postJson('/api/receipts', $receipt)->assertCreated();
+
+        $reader = $this->persistedActor($creator->branch, 'unapproved-editor', 'unapproved-editor@example.test', ['purchases.view', 'purchases.edit']);
+        $this->actingAs($reader, 'sanctum')->getJson($url)->assertForbidden();
+
+        $snapshot = $this->actingAs($editor, 'sanctum')->getJson($url)->assertOk()
+            ->assertJsonPath('data.order.locked_header', true)
+            ->assertJsonPath('data.order.items.0.locked', true)
+            ->assertJsonPath('data.order.items.1.locked', false)
+            ->json('data.order');
+        $newProduct = Product::query()->create([
+            'code' => 'NEW-LINE', 'name' => 'New product for the same order', 'unit' => 'հատ', 'purchase_price' => 0,
+            'lot_control' => true, 'expiry_control' => false, 'active' => true,
+        ]);
+        $items = $snapshot['items'];
+        $items[0]['qty'] = 3.345;
+        $unreceivedId = $items[1]['id'];
+        $items[1]['unit_cost'] = 8;
+        $items[] = ['product_id' => $newProduct->id, 'qty' => 2];
+        $payload = [...$snapshot, 'items' => $items, 'note' => 'Additional supplier items'];
+        $payload['reference_no'] = 'REF-00042-B';
+
+        $this->putJson($url, [...$payload, 'items' => array_slice($items, 1)])->assertUnprocessable();
+        $tooLittle = $items;
+        $tooLittle[0]['qty'] = 0.999;
+        $this->putJson($url, [...$payload, 'items' => $tooLittle])->assertUnprocessable();
+        $changedCost = $items;
+        $changedCost[0]['unit_cost'] = 20;
+        $this->putJson($url, [...$payload, 'items' => $changedCost])->assertUnprocessable();
+        $this->actingAs($reader, 'sanctum')->putJson($url, $payload)->assertForbidden();
+
+        $this->actingAs($editor, 'sanctum')->putJson($url, $payload)->assertOk();
+        $this->putJson($url, $payload)->assertConflict();
+        $this->assertDatabaseHas('purchase_orders', [
+            'id' => $orderId, 'order_no' => $snapshot['order_no'], 'reference_no' => 'REF-00042-B',
+            'status' => 'approved', 'approved_by' => $editor->id,
+        ]);
+        $this->assertDatabaseHas('purchase_order_items', [
+            'id' => $receivedItem->id, 'ordered_qty' => 3.345, 'received_qty' => 1, 'unit_cost' => 10.99,
+        ]);
+        $this->assertDatabaseHas('receipt_items', ['purchase_order_item_id' => $receivedItem->id, 'qty' => 1, 'unit_cost' => 10.99]);
+        $this->assertDatabaseHas('stock_lots', ['lot_no' => 'ORIGINAL-LOT', 'qty' => 1, 'unit_cost' => 10.99]);
+        $this->assertDatabaseMissing('purchase_order_items', ['id' => $unreceivedId]);
+        $this->assertDatabaseCount('receipts', 1);
+        $this->assertDatabaseCount('stock_lots', 1);
+        $this->assertDatabaseHas('audit_logs', ['entity_id' => $orderId, 'action' => 'Գնման պատվերի խմբագրում']);
+
+        $options = $this->getJson('/api/purchasing/receipts/options')->assertOk()
+            ->assertJsonPath('data.orders.0.reference_no', 'REF-00042-B')->json('data.orders.0.items');
+        $newItem = collect($options)->firstWhere('product_id', $newProduct->id);
+        self::assertNotNull($newItem);
+        $this->postJson('/api/receipts', [
+            ...$receipt, 'items' => [['purchase_order_item_id' => $newItem['id'], 'qty' => 2, 'lot_no' => 'NEW-LOT']],
+        ])->assertCreated();
+        $this->assertDatabaseHas('stock_lots', ['product_id' => $newProduct->id, 'purchase_order_id' => $orderId, 'qty' => 2]);
+    }
+
+    public function test_a_draft_opened_before_reference_numbers_can_still_be_saved(): void
+    {
+        [$creator, $orderId] = $this->documentOrder(null);
+        $editor = $this->persistedActor($creator->branch, 'legacy-draft-editor', 'legacy-draft-editor@example.test', [
+            'purchases.view', 'purchases.edit',
+        ]);
+        $url = "/api/purchases/{$orderId}";
+        $before = $this->actingAs($editor, 'sanctum')->getJson($url)->assertOk()->json('data.order');
+        unset($before['reference_no'], $before['revision']);
+        $revision = hash('sha256', json_encode($before, JSON_THROW_ON_ERROR));
+
+        $this->putJson($url, [...$before, 'revision' => $revision, 'note' => 'Saved from an open draft'])->assertOk();
+        $this->assertDatabaseHas('purchase_orders', ['id' => $orderId, 'note' => 'Saved from an open draft', 'reference_no' => null]);
+    }
+
+    public function test_pending_order_can_be_discarded_by_its_editor_or_an_approver_without_general_delete_access(): void
+    {
+        [$creator, $orderId] = $this->documentOrder();
+        $url = "/api/purchases/{$orderId}";
+        $editPermission = Permission::query()->firstOrCreate(
+            ['code' => 'purchases.edit'],
+            ['title' => 'purchases.edit', 'module' => 'purchases'],
+        );
+        $creator->role->permissions()->attach($editPermission);
+        $otherEditor = $this->persistedActor($creator->branch, 'other-editor', 'other-editor@example.test', ['purchases.view', 'purchases.edit']);
+        $this->actingAs($otherEditor, 'sanctum')->getJson('/api/pages/purchases')->assertOk()->assertJsonPath('data.0.can_discard', false);
+        $this->postJson("{$url}/discard", ['confirm' => true])->assertForbidden();
+
+        $this->actingAs($creator->fresh(), 'sanctum')->getJson('/api/pages/purchases')->assertOk()
+            ->assertJsonPath('data.0.can_discard', true)->assertJsonPath('data.0.can_delete', false);
+        $approver = $this->persistedActor($creator->branch, 'discard-approver', 'discard-approver@example.test', [
+            'purchases.view', 'purchases.edit', 'purchases.approve',
+        ]);
+        $this->actingAs($approver, 'sanctum')->getJson('/api/pages/purchases')->assertOk()->assertJsonPath('data.0.can_discard', true);
+        $this->postJson("{$url}/discard")->assertUnprocessable()->assertJsonValidationErrors('confirm');
+        $this->deleteJson($url, ['confirm' => true])->assertForbidden();
+
+        $retained = PurchaseOrder::query()->findOrFail($orderId)->replicate();
+        $retained->order_no = 'APPROVED-ORDER';
+        $retained->status = 'approved';
+        $retained->save();
+        $this->postJson("/api/purchases/{$retained->id}/discard", ['confirm' => true])->assertConflict();
+        $this->postJson("{$url}/discard", ['confirm' => true])->assertOk();
+        $this->assertDatabaseMissing('purchase_orders', ['id' => $orderId]);
+        $this->assertDatabaseMissing('purchase_order_items', ['purchase_order_id' => $orderId]);
+        $this->assertDatabaseHas('purchase_orders', ['id' => $retained->id]);
+    }
+
+    public function test_receipt_lot_choices_are_scoped_to_the_order_products_supplier_and_warehouse(): void
+    {
+        [$creator, $orderId] = $this->documentOrder();
+        $order = PurchaseOrder::query()->findOrFail($orderId);
+        $item = $order->items()->firstOrFail();
+        $otherSupplier = Supplier::query()->create(['name' => 'Other supplier', 'active' => true]);
+        $otherProduct = Product::query()->create([
+            'code' => 'OUTSIDE-ORDER', 'name' => 'Outside order', 'unit' => 'հատ', 'purchase_price' => 0,
+            'lot_control' => true, 'expiry_control' => false, 'active' => true,
+        ]);
+        $expiry = now()->addMonth()->toDateString();
+        $base = [
+            'product_id' => $item->product_id, 'location_id' => 0, 'supplier_id' => $order->supplier_id,
+            'qty' => 3, 'unit_cost' => 0, 'received_on' => now()->toDateString(), 'expires_on' => $expiry,
+        ];
+        foreach ([
+            ['lot_no' => 'SAME-LOT'],
+            ['lot_no' => 'SAME-LOT'],
+            ['lot_no' => 'LEGACY-LOT', 'supplier_id' => null, 'expires_on' => null],
+            ['lot_no' => 'OTHER-SUPPLIER', 'supplier_id' => $otherSupplier->id],
+            ['lot_no' => 'OTHER-PRODUCT', 'product_id' => $otherProduct->id],
+            ['lot_no' => 'OTHER-LOCATION', 'location_id' => 42],
+        ] as $lot) {
+            StockLot::query()->create([...$base, ...$lot]);
+        }
+        $url = "/api/purchasing/receipts/{$orderId}/lots";
+        $receiver = $this->persistedActor($creator->branch, 'lot-receiver', 'lot-receiver@example.test', ['receipts.view', 'receipts.create']);
+        $this->actingAs($receiver, 'sanctum')->getJson($url)->assertForbidden();
+        $approver = $this->persistedActor($creator->branch, 'lot-approver', 'lot-approver@example.test', [
+            'receipts.view', 'receipts.create', 'purchases.view', 'purchases.approve',
+        ]);
+        $this->actingAs($approver, 'sanctum')->getJson($url)->assertOk()->assertJsonCount(2, 'data');
+        $this->postJson("/api/purchases/{$orderId}/approve")->assertOk();
+        $this->actingAs($receiver, 'sanctum')->getJson($url)->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonPath('data.0.lot_no', 'SAME-LOT')->assertJsonPath('data.0.expires_on', $expiry)
+            ->assertJsonPath('data.0.supplier', $order->supplier->name)
+            ->assertJsonPath('data.1.lot_no', 'LEGACY-LOT')->assertJsonPath('data.1.expires_on', null)
+            ->assertJsonPath('data.1.supplier', null);
+    }
+
+    private function documentOrder(?string $referenceNo = '00042/Ա'): array
     {
         $central = Branch::query()->create(['name' => 'Central', 'code' => 'CENTRAL', 'active' => true]);
-        $actor = $this->persistedActor($central, 'pdf-buyer', 'pdf-buyer@example.test', ['purchases.view', 'purchases.create', 'purchases.approve']);
+        $actor = $this->persistedActor($central, 'pdf-buyer', 'pdf-buyer@example.test', ['purchases.view', 'purchases.create', 'purchases.approve', 'purchases.export']);
         $actor->update(['name' => 'PDF buyer']);
         $supplier = Supplier::query()->create(['name' => 'Հայկական մատակարար', 'tax_id' => '12345678', 'address' => 'Երևան, Կոմիտաս 12', 'active' => true]);
         $items = [];
@@ -375,8 +708,9 @@ class PurchasingWorkflowApiTest extends TestCase
         }
         $response = $this->actingAs($actor->fresh(), 'sanctum')->postJson('/api/purchases', [
             'supplier_id' => $supplier->id, 'ordered_on' => '2026-10-10', 'expected_on' => null,
+            'reference_no' => $referenceNo,
             'note' => "Առաքել կենտրոնական պահեստ։\n<test> & տվյալներ", 'items' => $items,
-        ])->assertCreated();
+        ])->assertCreated()->assertJsonPath('data.reference_no', $referenceNo);
 
         return [$actor->fresh(), (int) $response->json('data.id')];
     }
@@ -468,7 +802,7 @@ class PurchasingWorkflowApiTest extends TestCase
             $table->string('code')->nullable();
             $table->string('name');
             $table->string('unit');
-            $table->decimal('purchase_price', 14, 2);
+            $table->decimal('purchase_price', 14, 2)->default(0);
             $table->unsignedBigInteger('category_id')->nullable();
             $table->unsignedBigInteger('supplier_id')->nullable();
             $table->decimal('min_qty', 12, 3)->default(0);

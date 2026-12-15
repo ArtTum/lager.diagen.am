@@ -55,7 +55,7 @@ final class PermissionCatalog
             'suppliers' => ['view', 'create', 'edit', 'delete'],
             'products' => ['view', 'create', 'edit', 'delete', 'export'],
             'branches' => ['view', 'create', 'edit', 'delete', 'export'],
-            'purchases' => ['view', 'create', 'approve', 'export'],
+            'purchases' => ['view', 'create', 'edit', 'delete', 'approve', 'export'],
             'receipts' => ['view', 'create', 'export'],
             'stock' => ['view', 'create', 'edit', 'export'],
             'requests' => ['view', 'create', 'edit', 'approve', 'export'],
@@ -119,7 +119,7 @@ final class PermissionCatalog
     /** @return list<string> */
     public static function centralOnly(): array
     {
-        return ['inventory.approve', 'requests.approve', 'transfers.approve', 'purchases.approve', 'receipts.create'];
+        return ['inventory.approve', 'requests.approve', 'transfers.approve', 'purchases.approve', 'purchases.edit', 'purchases.delete', 'receipts.create'];
     }
 
     /** Capabilities a branch-scoped account may receive even if its role is misconfigured. @return list<string> */

@@ -35,6 +35,54 @@ class StockConsumptionApiTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_branch_stock_list_and_export_show_only_current_or_historical_branch_products(): void
+    {
+        $central = Branch::query()->create(['name' => 'Central', 'code' => 'CENTRAL', 'active' => true]);
+        $branch = Branch::query()->create(['name' => 'Erebuni', 'code' => 'EREB', 'active' => true]);
+        $other = Branch::query()->create(['name' => 'Gyumri', 'code' => 'GYUM', 'active' => true]);
+        $actor = $this->branchUser($branch, 10);
+        $actor->role->permissions->push(new Permission(['code' => 'stock.view']), new Permission(['code' => 'stock.export']));
+        $this->actingAs($actor, 'sanctum');
+
+        foreach (['Available', 'Depleted', 'Received earlier', 'Sent earlier', 'Other branch', 'Pending dispatch', 'Pending transfer', 'Never stocked'] as $name) {
+            $products[$name] = Product::query()->create(['code' => 'STOCK-'.$name, 'name' => $name, 'unit' => 'հատ']);
+        }
+        $expiry = now()->addMonth()->toDateString();
+        $this->lot($products['Available'], $branch->id, 'LOCAL-1', 1.5, $expiry);
+        $this->lot($products['Available'], $branch->id, 'LOCAL-2', 2, $expiry);
+        $this->lot($products['Available'], $other->id, 'OTHER-1', 50, $expiry);
+        $this->lot($products['Depleted'], $branch->id, 'ZERO', 0, $expiry);
+        $this->lot($products['Other branch'], $other->id, 'OTHER-2', 5, $expiry);
+        foreach ([
+            ['Received earlier', 'branch_in', 0, $branch->id],
+            ['Sent earlier', 'transfer_sent', $branch->id, $other->id],
+            ['Other branch', 'branch_in', 0, $other->id],
+            ['Pending dispatch', 'branch_out', 0, $branch->id],
+            ['Pending transfer', 'transfer_sent', $other->id, $branch->id],
+        ] as [$name, $type, $from, $to]) {
+            Movement::query()->create([
+                'movement_no' => 'MOV-'.$name, 'type' => $type, 'product_id' => $products[$name]->id,
+                'from_location' => $from, 'to_location' => $to, 'qty' => 1, 'unit_cost' => 100,
+                'reason' => '', 'actor_id' => $actor->id, 'happened_at' => now(),
+            ]);
+        }
+
+        $data = $this->getJson('/api/pages/stock')->assertOk()->assertJsonPath('pagination.total', 4)->json('data');
+        self::assertSame(['Available', 'Depleted', 'Received earlier', 'Sent earlier'], array_column($data, 'name'));
+        self::assertSame([3.5, 0.0, 0.0, 0.0], array_map('floatval', array_column($data, 'quantity')));
+        $this->getJson('/api/pages/stock?search=Pending')->assertOk()->assertJsonPath('pagination.total', 0);
+        foreach (['csv', 'xlsx'] as $format) {
+            $export = $this->get('/api/pages/stock/export?format='.$format)->assertOk()->streamedContent();
+            self::assertStringContainsString('Received earlier', $export);
+            self::assertStringNotContainsString('Other branch', $export);
+            self::assertStringNotContainsString('Pending transfer', $export);
+        }
+
+        $actor->branch_id = $central->id;
+        $actor->setRelation('branch', $central);
+        $this->getJson('/api/pages/stock')->assertOk()->assertJsonPath('pagination.total', 8);
+    }
+
     public function test_branch_consumption_uses_fefo_and_rejects_reserved_or_excess_quantity(): void
     {
         Branch::query()->create(['name' => 'Central', 'code' => 'CENTRAL', 'active' => true]);
@@ -142,7 +190,40 @@ class StockConsumptionApiTest extends TestCase
 
         $this->postJson('/api/stock/adjust', [...$data, 'location_id' => 0])->assertOk();
         self::assertSame(0, (int) StockLot::query()->sole()->location_id);
+        self::assertSame('CENTRAL-LOT', StockLot::query()->sole()->lot_no);
+        self::assertSame(0.0, (float) StockLot::query()->sole()->unit_cost);
         self::assertSame(0, (int) Movement::query()->sole()->to_location);
+        self::assertSame(0.0, (float) Movement::query()->sole()->unit_cost);
+    }
+
+    public function test_stock_adjustment_assigns_a_distinct_number_when_new_lot_number_is_blank_or_omitted(): void
+    {
+        $central = Branch::query()->create(['name' => 'Central', 'code' => 'CENTRAL', 'active' => true]);
+        $branch = Branch::query()->create(['name' => 'Erebuni', 'code' => 'EREB', 'active' => true]);
+        $product = Product::query()->create([
+            'code' => 'OPENING', 'name' => 'Opening stock item', 'unit' => 'հատ',
+            'lot_control' => true, 'expiry_control' => true,
+        ]);
+        $actor = $this->branchUser($central, 10);
+        $actor->role->permissions->push(new Permission(['code' => 'stock.edit']));
+        $this->actingAs($actor, 'sanctum');
+        $data = ['product_id' => $product->id, 'location_id' => $branch->id, 'delta_qty' => 7, 'reason' => 'Opening stock'];
+
+        $this->postJson('/api/stock/adjust', $data)->assertUnprocessable()->assertJsonValidationErrors('expires_on');
+
+        $data['expires_on'] = now()->addMonth()->toDateString();
+        $this->postJson('/api/stock/adjust', $data)->assertOk();
+        $this->postJson('/api/stock/adjust', [...$data, 'lot_no' => ''])->assertOk();
+
+        $lots = StockLot::query()->orderBy('id')->get();
+        self::assertCount(2, $lots);
+        self::assertNotSame($lots[0]->lot_no, $lots[1]->lot_no);
+        foreach ($lots as $lot) {
+            self::assertStringStartsWith('AUTO-', $lot->lot_no);
+            self::assertSame('7.000', $lot->qty);
+            self::assertSame((int) $branch->id, (int) $lot->location_id);
+        }
+        self::assertSame($lots->modelKeys(), Movement::query()->orderBy('id')->pluck('lot_id')->all());
     }
 
     private function lot(Product $product, int $location, string $lotNo, float $quantity, string $expiresOn): StockLot
@@ -208,6 +289,7 @@ class StockConsumptionApiTest extends TestCase
             $table->string('code');
             $table->string('name');
             $table->string('unit');
+            $table->decimal('min_qty', 12, 3)->default(0);
             $table->decimal('purchase_price', 14, 2)->default(0);
             $table->boolean('lot_control')->default(false);
             $table->boolean('expiry_control')->default(false);

@@ -5,6 +5,7 @@ namespace App\Repositories;
 use App\Models\Branch;
 use App\Models\InventoryLine;
 use App\Models\InventorySession;
+use App\Models\Movement;
 use App\Models\Product;
 use App\Models\StockLot;
 use App\Models\Supplier;
@@ -13,10 +14,13 @@ use Illuminate\Support\Collection;
 
 class InventoryRepository
 {
-    public function listQuery(int $location, string $search = ''): Builder
+    public function listQuery(int $location, string $search = '', bool $includeDiscardState = false): Builder
     {
         return InventorySession::query()->with(['location:id,name', 'starter:id,name', 'approver:id,name'])
             ->withCount(['lines', 'lines as counted_lines_count' => fn ($lines) => $lines->whereNotNull('counted_qty')])
+            ->when($includeDiscardState, fn ($query) => $query->withExists([
+                'lines as has_saved_counts' => fn ($lines) => $lines->withSavedCount(),
+            ]))
             ->when($location > 0, fn ($query) => $query->where('location_id', $location))
             ->when($search !== '', fn ($query) => $query->where(fn ($where) => $where->where('inventory_no', 'like', "%{$search}%")
                 ->orWhereHas('location', fn ($branch) => $branch->where('name', 'like', "%{$search}%")))
@@ -27,7 +31,7 @@ class InventoryRepository
     {
         return InventorySession::query()->with([
             'location:id,name', 'starter:id,name', 'approver:id,name',
-            'lines.product:id,code,name,unit,lot_control,expiry_control,purchase_price',
+            'lines.product:id,code,name,unit,lot_control,expiry_control',
             'lines.lot:id,lot_no,expires_on,qty', 'lines.countedSupplier:id,name',
         ])->findOrFail($id);
     }
@@ -100,9 +104,24 @@ class InventoryRepository
         InventoryLine::query()->insert($lines);
     }
 
-    public function lockSession(int $id, array $statuses): ?InventorySession
+    public function lockSession(int $id, array $statuses = []): ?InventorySession
     {
-        return InventorySession::query()->whereKey($id)->whereIn('status', $statuses)->lockForUpdate()->first();
+        return InventorySession::query()->whereKey($id)
+            ->when($statuses !== [], fn ($query) => $query->whereIn('status', $statuses))
+            ->lockForUpdate()->first();
+    }
+
+    public function hasStockMovements(InventorySession $session): bool
+    {
+        return Movement::query()->where('reference', $session->inventory_no)->exists();
+    }
+
+    public function deleteDraft(InventorySession $session): int
+    {
+        $lineCount = $session->lines()->delete();
+        abort_unless($session->delete(), 409, 'Գույքագրումը չհաջողվեց ջնջել։');
+
+        return $lineCount;
     }
 
     public function lockLines(int $sessionId): Collection

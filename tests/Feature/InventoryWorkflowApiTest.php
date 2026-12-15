@@ -99,7 +99,8 @@ class InventoryWorkflowApiTest extends TestCase
         $foundLot = StockLot::query()->where('product_id', $unstockedProduct->id)->firstOrFail();
         self::assertSame('FOUND-LOT', $foundLot->lot_no);
         self::assertEquals(2.0, (float) $foundLot->qty);
-        self::assertEquals(21.0, (float) $foundLot->unit_cost);
+        self::assertEquals(0.0, (float) $foundLot->unit_cost);
+        self::assertEquals(10.0, (float) $existingLot->fresh()->unit_cost);
         self::assertSame(2, Movement::query()->where('reference', InventorySession::query()->findOrFail($sessionId)->inventory_no)->count());
         self::assertDatabaseHas('audit_logs', ['entity' => 'inventory_sessions', 'entity_id' => $sessionId, 'action' => 'Գույքագրումը հաստատվեց և փակվեց']);
     }
@@ -236,6 +237,51 @@ class InventoryWorkflowApiTest extends TestCase
         self::assertNull($line->fresh()->counted_qty);
         self::assertSame(0, Movement::query()->count());
         self::assertSame(0, DB::table('audit_logs')->count());
+    }
+
+    public function test_creator_can_discard_only_an_empty_draft_with_confirmation(): void
+    {
+        [$sessionId, $line, $lot] = $this->prepareInventory(null, 5);
+        $central = Branch::query()->where('code', 'CENTRAL')->sole();
+        $anotherBranch = Branch::query()->create(['name' => 'Branch', 'code' => 'BRANCH', 'active' => true]);
+        $creator = $this->user($central, 'draft-creator', 10, ['inventory.view', 'inventory.create']);
+        $viewer = $this->user($central, 'draft-viewer', 10, ['inventory.view']);
+        $anotherCreator = $this->user($central, 'another-creator', 30, ['inventory.view', 'inventory.create']);
+        $relocatedCreator = $this->user($anotherBranch, 'relocated-creator', 10, ['inventory.view', 'inventory.create']);
+        $url = "/api/inventory/{$sessionId}";
+        $confirmation = ['confirm' => true];
+
+        $this->actingAs($viewer, 'sanctum')->deleteJson($url, $confirmation)->assertForbidden();
+        $this->actingAs($anotherCreator, 'sanctum')->getJson('/api/inventory')->assertOk()->assertJsonPath('data.0.can_discard', false);
+        $this->deleteJson($url, $confirmation)->assertForbidden();
+        $this->actingAs($relocatedCreator, 'sanctum')->deleteJson($url, $confirmation)->assertForbidden();
+        $this->actingAs($creator, 'sanctum')->deleteJson($url)->assertUnprocessable()->assertJsonValidationErrors('confirm');
+        $this->getJson('/api/inventory')->assertOk()->assertJsonPath('data.0.can_discard', true);
+
+        $line->update(['counted_qty' => 0]);
+        $this->getJson('/api/inventory')->assertOk()->assertJsonPath('data.0.can_discard', false);
+        $this->deleteJson($url, $confirmation)->assertConflict();
+        $line->update(['counted_qty' => null, 'difference_reason' => 'A saved explanation']);
+        $this->getJson('/api/inventory')->assertOk()->assertJsonPath('data.0.can_discard', false);
+        $this->deleteJson($url, $confirmation)->assertConflict();
+        $line->update(['difference_reason' => null]);
+        $session = InventorySession::query()->findOrFail($sessionId);
+        foreach (['counted', 'closed'] as $status) {
+            $session->update(['status' => $status]);
+            $this->getJson('/api/inventory')->assertOk()->assertJsonPath('data.0.can_discard', false);
+            $this->deleteJson($url, $confirmation)->assertConflict();
+        }
+        $session->update(['status' => 'open']);
+
+        $this->deleteJson($url, $confirmation)->assertOk()->assertJsonPath('message', 'Գույքագրումը ջնջվեց։');
+        $this->deleteJson($url, $confirmation)->assertNotFound();
+        $this->assertDatabaseMissing('inventory_sessions', ['id' => $sessionId]);
+        $this->assertDatabaseMissing('inventory_lines', ['session_id' => $sessionId]);
+        $this->assertDatabaseHas('audit_logs', [
+            'actor_id' => $creator->id, 'entity' => 'inventory_sessions', 'entity_id' => $sessionId, 'action' => 'Դատարկ գույքագրումը ջնջվեց',
+        ]);
+        self::assertSame('5.000', $lot->fresh()->qty);
+        $this->assertDatabaseCount('movements', 0);
     }
 
     private function prepareInventory(?string $expiry, float $quantity): array

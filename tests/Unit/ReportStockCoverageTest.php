@@ -40,6 +40,7 @@ class ReportStockCoverageTest extends TestCase
             $table->id();
             $table->unsignedBigInteger('product_id');
             $table->unsignedBigInteger('location_id');
+            $table->unsignedBigInteger('supplier_id')->nullable();
             $table->decimal('qty', 12, 3);
             $table->decimal('unit_cost', 14, 2)->default(1);
         });
@@ -95,5 +96,32 @@ class ReportStockCoverageTest extends TestCase
         self::assertEqualsCanonicalizing(['DEPLETED', 'NEVER-STOCKED'], $rows->keys()->all());
         self::assertSame(0.0, (float) $rows['DEPLETED']->quantity);
         self::assertSame('Կենտրոնական պահեստ', $rows['DEPLETED']->branch_name);
+    }
+
+    public function test_stock_report_uses_the_lot_suppliers_and_checks_minimum_against_the_full_balance(): void
+    {
+        DB::table('suppliers')->insert([
+            ['id' => 1, 'name' => 'First supplier'],
+            ['id' => 2, 'name' => 'Second supplier'],
+            ['id' => 3, 'name' => 'Legacy catalog supplier'],
+        ]);
+        DB::table('products')->insert(['id' => 1, 'code' => 'SHARED', 'name' => 'Shared product', 'supplier_id' => 3]);
+        DB::table('stock_lots')->insert([
+            ['product_id' => 1, 'location_id' => 0, 'supplier_id' => 1, 'qty' => 3, 'unit_cost' => 10],
+            ['product_id' => 1, 'location_id' => 0, 'supplier_id' => 2, 'qty' => 9, 'unit_cost' => 20],
+        ]);
+        $reports = new ReportRepository;
+
+        $total = $reports->query('central_stock', '', '', 0)->sole();
+        self::assertSame(12.0, (float) $total->quantity);
+        self::assertSame(210.0, (float) $total->value);
+        self::assertEqualsCanonicalizing(['First supplier', 'Second supplier'], explode(',', $total->supplier));
+
+        $bySupplier = $reports->query('central_stock', '', '', 0, ['supplier_id' => 1])->sole();
+        self::assertSame('First supplier', $bySupplier->supplier);
+        self::assertSame(3.0, (float) $bySupplier->quantity);
+        self::assertSame(30.0, (float) $bySupplier->value);
+        self::assertSame(0, $reports->query('central_stock', '', '', 0, ['supplier_id' => 3])->paginate()->total());
+        self::assertSame(0, $reports->query('low_stock', '', '', 0, ['supplier_id' => 1])->paginate()->total());
     }
 }

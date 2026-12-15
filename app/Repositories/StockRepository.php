@@ -24,9 +24,10 @@ class StockRepository
         return $branches;
     }
 
-    public function matrixProductsQuery(string $search = ''): Builder
+    public function matrixProductsQuery(string $search = '', int $location = 0): Builder
     {
         return Product::query()->where('active', true)
+            ->when($location > 0, fn (Builder $query) => $query->withStockHistoryAt($location))
             ->when($search !== '', fn ($query) => $query->where(fn ($where) => $where->where('code', 'like', "%{$search}%")->orWhere('name', 'like', "%{$search}%")))
             ->orderBy('name')->orderBy('id');
     }

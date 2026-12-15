@@ -211,7 +211,7 @@ class StockRequestWorkflowApiTest extends TestCase
         $otherBranch = Branch::query()->create(['name' => 'Gyumri', 'code' => 'GYUM', 'active' => true]);
         $product = Product::query()->create([
             'code' => 'API-SUG-001', 'name' => 'Suggestion item', 'unit' => 'հատ', 'purchase_price' => 100,
-            'optimal_qty' => 10, 'lot_control' => true, 'expiry_control' => true, 'active' => true,
+            'min_qty' => 10, 'optimal_qty' => 99, 'lot_control' => true, 'expiry_control' => true, 'active' => true,
         ]);
         foreach ([
             [$branch->id, now()->addDays(10)->toDateString(), 4],
@@ -255,7 +255,7 @@ class StockRequestWorkflowApiTest extends TestCase
         $branch = Branch::query()->create(['name' => 'Erebuni', 'code' => 'EREB', 'active' => true]);
         $product = Product::query()->create([
             'code' => 'API-SUG-USAGE', 'name' => 'Consumed supply', 'unit' => 'լիտր', 'purchase_price' => 100,
-            'optimal_qty' => 20, 'lot_control' => true, 'expiry_control' => true, 'active' => true,
+            'min_qty' => 20, 'optimal_qty' => 99, 'lot_control' => true, 'expiry_control' => true, 'active' => true,
         ]);
         StockLot::query()->create([
             'product_id' => $product->id, 'location_id' => $branch->id, 'lot_no' => 'USAGE-LOT',
@@ -575,6 +575,7 @@ class StockRequestWorkflowApiTest extends TestCase
             $table->string('name');
             $table->string('unit');
             $table->decimal('purchase_price', 14, 2);
+            $table->decimal('min_qty', 12, 3)->default(0);
             $table->decimal('optimal_qty', 12, 3)->default(0);
             $table->boolean('lot_control');
             $table->boolean('expiry_control');

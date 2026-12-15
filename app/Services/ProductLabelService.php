@@ -19,11 +19,13 @@ class ProductLabelService
         $product = $this->products->findActiveProduct($productId);
         $category = $product->category?->name;
         $code = trim((string) ($product->barcode ?: $product->code));
+        $barcode = null;
+        $barcodeError = null;
         try {
-            $barcode = $this->code39($code);
-            $barcodeError = null;
+            if ($code !== '') {
+                $barcode = $this->code39($code);
+            }
         } catch (RuntimeException $exception) {
-            $barcode = null;
             $barcodeError = $exception->getMessage();
         }
 

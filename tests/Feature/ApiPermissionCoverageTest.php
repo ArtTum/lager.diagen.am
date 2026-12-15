@@ -156,7 +156,7 @@ class ApiPermissionCoverageTest extends TestCase
         }
 
         $last = end($segments);
-        if ($path === 'requests/suggestions') {
+        if ($path === 'requests/suggestions' || ($path === 'inventory/{session}' && $method === 'DELETE')) {
             $action = 'create';
         } elseif ($path === 'notifications/read') {
             // Read receipts are per-user state; the catalog has no separate write capability.
@@ -165,7 +165,7 @@ class ApiPermissionCoverageTest extends TestCase
             $action = 'export';
         } elseif (in_array($last, ['approve', 'review'], true)) {
             $action = 'approve';
-        } elseif (in_array($last, ['adjust', 'count', 'draft', 'receive', 'reverse', 'ship'], true)
+        } elseif (in_array($last, ['adjust', 'count', 'discard', 'draft', 'receive', 'reverse', 'ship'], true)
             || preg_match('#\Arequests/\{[^/]+\}/\{action\}\z#', $path)) {
             $action = 'edit';
         } else {

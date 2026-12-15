@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Api\ApproveInventorySessionRequest;
 use App\Http\Requests\Api\CountInventorySessionRequest;
+use App\Http\Requests\Api\DiscardInventorySessionRequest;
 use App\Http\Requests\Api\PageDataRequest;
 use App\Http\Requests\Api\StoreInventorySessionRequest;
 use App\Services\InventoryService;
@@ -80,6 +81,13 @@ class InventoryController extends Controller
         $result = $this->inventory->count($request->user(), (string) $request->ip(), (int) $session, $request->validated());
 
         return response()->json(['data' => $result, 'message' => 'Քանակները պահպանվեցին և ուղարկվեցին անկախ հաստատման։']);
+    }
+
+    public function discard(DiscardInventorySessionRequest $request, string $session): JsonResponse
+    {
+        $this->inventory->discard($request->user(), (string) $request->ip(), (int) $session);
+
+        return response()->json(['message' => 'Գույքագրումը ջնջվեց։']);
     }
 
     public function approve(ApproveInventorySessionRequest $request, string $session): JsonResponse

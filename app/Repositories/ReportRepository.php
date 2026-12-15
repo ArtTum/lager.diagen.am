@@ -68,6 +68,7 @@ class ReportRepository
     /** @param array<string, mixed> $filters */
     private function stockQuery(string $type, ?int $branchId, array $filters): Builder
     {
+        $supplierId = $filters['supplier_id'] ?? null;
         $reservedRequests = StockRequestItem::query()
             ->join('stock_requests as r', 'r.id', '=', 'request_items.request_id')
             ->whereIn('r.status', ['approved', 'partially_approved', 'collecting', 'ready_to_ship'])
@@ -107,20 +108,29 @@ class ReportRepository
             })
             ->leftJoin('branches as b', 'b.id', '=', 'l.location_id')
             ->leftJoin('categories as c', 'c.id', '=', 'products.category_id')
-            ->leftJoin('suppliers as s', 's.id', '=', 'products.supplier_id')
+            ->leftJoin('suppliers as s', 's.id', '=', 'l.supplier_id')
             ->where('products.active', true)
             ->when($filters['product_id'] ?? null, fn ($builder, $id) => $builder->where('products.id', $id))
-            ->when($filters['supplier_id'] ?? null, fn ($builder, $id) => $builder->where('products.supplier_id', $id))
             ->when($filters['category_id'] ?? null, fn ($builder, $id) => $builder->where('products.category_id', $id))
-            ->groupBy('products.id', 'products.code', 'products.name', 'products.unit', 'products.min_qty', 'products.optimal_qty', 'products.max_qty', 'c.name', 's.name', 'l.location_id', 'b.name')
+            ->groupBy('products.id', 'products.code', 'products.name', 'products.unit', 'products.min_qty', 'products.max_qty', 'c.name', 'l.location_id', 'b.name')
             ->selectRaw("COALESCE(b.name, CASE WHEN l.location_id = 0 THEN 'Կենտրոնական պահեստ' WHEN l.location_id IS NULL THEN 'Պահեստում չկա' ELSE 'Չնշված պահեստ' END) as branch_name")
-            ->selectRaw('l.location_id, products.code, products.name as product_name, c.name as category, s.name as supplier, products.unit')
-            ->selectRaw('COALESCE(SUM(l.qty), 0) as quantity, COALESCE(SUM(l.qty * l.unit_cost), 0) as value')
-            ->selectRaw('products.min_qty, products.optimal_qty, products.max_qty')
-            ->selectSub($reservedRequests, 'reserved_requests')
-            ->selectSub($reservedTransfers, 'reserved_transfers')
+            ->selectRaw('l.location_id, products.code, products.name as product_name, c.name as category, products.unit')
+            ->selectRaw('products.min_qty, products.max_qty')
             ->orderBy('branch_name')->orderBy('product_name');
 
+        if ($supplierId === null) {
+            $query->selectRaw('GROUP_CONCAT(DISTINCT CASE WHEN l.qty > 0 THEN s.name END) as supplier')
+                ->selectRaw('COALESCE(SUM(l.qty), 0) as quantity, COALESCE(SUM(l.qty * l.unit_cost), 0) as value')
+                ->selectSub($reservedRequests, 'reserved_requests')
+                ->selectSub($reservedTransfers, 'reserved_transfers');
+        } else {
+            $query->selectRaw('MAX(CASE WHEN l.supplier_id = ? THEN s.name END) as supplier', [$supplierId])
+                ->selectRaw('SUM(CASE WHEN l.supplier_id = ? THEN l.qty ELSE 0 END) as quantity', [$supplierId])
+                ->selectRaw('SUM(CASE WHEN l.supplier_id = ? THEN l.qty * l.unit_cost ELSE 0 END) as value', [$supplierId])
+                ->havingRaw('COUNT(CASE WHEN l.supplier_id = ? THEN 1 END) > 0', [$supplierId]);
+        }
+
+        // The threshold is for the product's full balance at the location.
         if ($type === 'low_stock') {
             $query->havingRaw('COALESCE(SUM(l.qty), 0) <= products.min_qty');
         }
@@ -193,7 +203,7 @@ class ReportRepository
             ->whereBetween('po.ordered_on', [$from, $to])
             ->when($filters['supplier_id'] ?? null, fn ($query, $id) => $query->where('s.id', $id))
             ->when($filters['product_id'] ?? null, fn ($query, $id) => $query->where('p.id', $id))
-            ->selectRaw('po.order_no as document_no, po.ordered_on as happened_on, po.status, s.name as supplier, p.code, p.name as product_name, purchase_order_items.ordered_qty as ordered_quantity, purchase_order_items.received_qty as received_quantity, purchase_order_items.unit_cost, (purchase_order_items.ordered_qty * purchase_order_items.unit_cost) as value')
+            ->selectRaw('po.order_no as document_no, po.reference_no, po.ordered_on as happened_on, po.status, s.name as supplier, p.code, p.name as product_name, purchase_order_items.ordered_qty as ordered_quantity, purchase_order_items.received_qty as received_quantity, purchase_order_items.unit_cost, (purchase_order_items.ordered_qty * purchase_order_items.unit_cost) as value')
             ->orderByDesc('po.ordered_on')->orderBy('po.order_no')->orderBy('p.name');
     }
 

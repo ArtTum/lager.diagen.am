@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Branch;
+use App\Models\Movement;
 use App\Models\Permission;
 use App\Models\Product;
 use App\Models\Role;
@@ -23,7 +24,7 @@ class StockMatrixApiTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach (['stock_lots', 'products', 'role_permissions', 'permissions', 'users', 'roles', 'branches'] as $table) {
+        foreach (['movements', 'stock_lots', 'products', 'role_permissions', 'permissions', 'users', 'roles', 'branches'] as $table) {
             Schema::dropIfExists($table);
         }
 
@@ -82,17 +83,43 @@ class StockMatrixApiTest extends TestCase
             $this->lot((int) $product->id, (int) $gyumri->id, 200 + $index);
         }
 
+        $unrelated = Product::query()->create(['code' => 'ITEM-00', 'name' => 'Item 00 other branch', 'unit' => 'հատ']);
+        $this->lot($unrelated->id, $gyumri->id, 10);
+        $depleted = Product::query()->create(['code' => 'ITEM-07', 'name' => 'Item 07 depleted', 'unit' => 'հատ']);
+        $this->lot($depleted->id, $erebuni->id, 0);
+        $received = Product::query()->create(['code' => 'ITEM-08', 'name' => 'Item 08 received', 'unit' => 'հատ']);
+        $pending = Product::query()->create(['code' => 'ITEM-09', 'name' => 'Item 09 in transit', 'unit' => 'հատ']);
+        foreach ([[$received, 'branch_in'], [$pending, 'branch_out']] as [$product, $type]) {
+            Movement::query()->create([
+                'product_id' => $product->id, 'type' => $type, 'from_location' => 0, 'to_location' => $erebuni->id, 'qty' => 3,
+            ]);
+        }
+
         $this->getJson('/api/stock/matrix?per_page=5&page=2&search=ITEM-')
             ->assertOk()
             ->assertJsonCount(1, 'locations')
             ->assertJsonPath('locations.0.id', $erebuni->id)
             ->assertJsonPath('pagination.current_page', 2)
             ->assertJsonPath('pagination.last_page', 2)
-            ->assertJsonPath('pagination.total', 6)
+            ->assertJsonPath('pagination.total', 8)
+            ->assertJsonCount(3, 'data')
+            ->assertJsonPath('data.0.code', 'ITEM-06')
             ->assertJsonPath('data.0.quantities.'.$erebuni->id, 6)
             ->assertJsonPath('data.0.total', 6)
+            ->assertJsonPath('data.1.code', 'ITEM-07')
+            ->assertJsonPath('data.1.total', 0)
+            ->assertJsonPath('data.2.code', 'ITEM-08')
+            ->assertJsonPath('data.2.total', 0)
             ->assertJsonMissingPath('data.0.quantities.'.$central->id)
             ->assertJsonMissingPath('data.0.quantities.'.$gyumri->id);
+
+        $this->getJson('/api/stock/matrix?search=ITEM-00')->assertOk()->assertJsonPath('pagination.total', 0);
+        $csv = $this->get('/api/stock/matrix/export?search=ITEM-')->assertOk()->streamedContent();
+        self::assertStringContainsString('ITEM-07', $csv);
+        self::assertStringContainsString('ITEM-08', $csv);
+        self::assertStringNotContainsString('ITEM-00', $csv);
+        self::assertStringNotContainsString('ITEM-09', $csv);
+        self::assertStringNotContainsString('Gyumri', $csv);
     }
 
     public function test_matrix_export_includes_each_product_once_across_chunks_with_names_out_of_id_order(): void
@@ -123,8 +150,9 @@ class StockMatrixApiTest extends TestCase
     private function roleWithStockView(): Role
     {
         $role = Role::query()->create(['name' => 'stock_test', 'title' => 'Stock access']);
-        $permission = Permission::query()->create(['code' => 'stock.view', 'title' => 'View stock', 'module' => 'stock']);
-        $role->permissions()->attach($permission);
+        foreach (['stock.view' => 'View stock', 'stock.export' => 'Export stock'] as $code => $title) {
+            $role->permissions()->attach(Permission::query()->create(['code' => $code, 'title' => $title, 'module' => 'stock']));
+        }
 
         return $role;
     }
@@ -180,6 +208,14 @@ class StockMatrixApiTest extends TestCase
             $table->unsignedBigInteger('location_id');
             $table->string('lot_no');
             $table->decimal('qty', 12, 3)->default(0);
+        });
+        Schema::create('movements', function (Blueprint $table): void {
+            $table->id();
+            $table->unsignedBigInteger('product_id');
+            $table->string('type');
+            $table->unsignedBigInteger('from_location')->nullable();
+            $table->unsignedBigInteger('to_location')->nullable();
+            $table->decimal('qty', 12, 3);
         });
     }
 }

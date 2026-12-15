@@ -22,8 +22,9 @@ class CatalogService
         abort_unless(in_array($kind, ['branches', 'products', 'users', 'roles', 'transfers', 'requests', 'stock'], true), 404);
         $canViewPurchases = $actor->hasPermissionCode('purchases.view');
         $canViewSuppliers = $actor->hasPermissionCode('suppliers.view');
-        $options = $this->catalog->options($kind, $canViewPurchases, $canViewPurchases || $canViewSuppliers);
-        if (! $canViewPurchases && ! $canViewSuppliers) {
+        $includeSuppliers = $kind !== 'products' && ($canViewPurchases || $canViewSuppliers);
+        $options = $this->catalog->options($kind, $includeSuppliers);
+        if (! $includeSuppliers) {
             $options['suppliers'] = collect();
         }
         $location = (int) $actor->currentLocationId();
@@ -68,7 +69,6 @@ class CatalogService
             $this->assertAssignableRole($actor, (int) $data['role_id']);
         }
         if ($kind === 'products' && ! $actor->hasPermissionCode('purchases.view')) {
-            unset($data['purchase_price']);
             $data['purchase_price'] = 0;
         }
         $this->validateBusinessRules($kind, $data);
@@ -89,11 +89,12 @@ class CatalogService
         if ($kind === 'products' && ! $actor->hasPermissionCode('purchases.view')) {
             unset($data['purchase_price']);
         }
-        $this->validateBusinessRules($kind, $data);
-
         return DB::transaction(function () use ($actor, $ip, $kind, $id, $data): Model {
             $record = $this->catalog->find($kind, $id);
             $this->assertLocationScope($actor, $kind, $record, $data);
+            if ($kind === 'products') {
+                $this->validateBusinessRules($kind, $data + $record->only(['min_qty', 'max_qty']));
+            }
             if ($kind === 'users' && array_key_exists('role_id', $data)) {
                 $this->assertAssignableRole($actor, (int) $data['role_id']);
             }
@@ -216,8 +217,12 @@ class CatalogService
             return;
         }
         $maximum = (float) ($data['max_qty'] ?? 0);
-        if ($maximum > 0 && ((float) ($data['min_qty'] ?? 0) > $maximum || (float) ($data['optimal_qty'] ?? 0) > $maximum)) {
-            throw ValidationException::withMessages(['max_qty' => ['MIN-ը և OPTIMAL-ը չեն կարող գերազանցել MAX-ը։']]);
+        if ($maximum > 0 && (float) ($data['min_qty'] ?? 0) > $maximum) {
+            throw ValidationException::withMessages(['max_qty' => ['MIN-ը չի կարող գերազանցել MAX-ը։']]);
+        }
+        // Older catalog clients can still explicitly submit a legacy target.
+        if ($maximum > 0 && (float) ($data['optimal_qty'] ?? 0) > $maximum) {
+            throw ValidationException::withMessages(['max_qty' => ['OPTIMAL-ը չի կարող գերազանցել MAX-ը։']]);
         }
     }
 

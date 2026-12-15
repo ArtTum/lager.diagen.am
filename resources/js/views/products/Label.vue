@@ -25,9 +25,9 @@ useLiveRefresh(load, { isBusy: loading });
 </script>
 
 <template>
-  <main class="product-label-page"><div class="page-heading no-print"><div><p class="eyebrow">ԱՊՐԱՆՔԻ ՊԻՏԱԿ</p><h1>{{ data?.product?.name || 'Բեռնում է…' }}</h1><p class="muted">Տպման չափը՝ 70 × 42 մմ։</p></div><div class="stock-actions"><RouterLink class="secondary-button" to="/products">Վերադառնալ ապրանքներին</RouterLink><button class="primary-button" type="button" :disabled="!data?.barcode_svg" @click="printLabel">Տպել պիտակը</button></div></div>
+  <main class="product-label-page"><div class="page-heading no-print"><div><p class="eyebrow">ԱՊՐԱՆՔԻ ՊԻՏԱԿ</p><h1>{{ data?.product?.name || 'Բեռնում է…' }}</h1><p class="muted">Տպման չափը՝ 70 × 42 մմ։</p></div><div class="stock-actions"><RouterLink class="secondary-button" to="/products">Վերադառնալ ապրանքներին</RouterLink><button class="primary-button" type="button" :disabled="!data || Boolean(data.barcode_error)" @click="printLabel">Տպել պիտակը</button></div></div>
     <p v-if="error" class="alert-error" role="alert">{{ error }}</p>
-    <section v-else-if="data" class="product-label-preview"><strong>{{ data.product.name }}</strong><div class="product-label-meta">{{ data.product.code }}<span v-if="data.product.category"> · {{ data.product.category }}</span><span v-if="data.product.package"> · {{ data.product.package }}</span></div><div v-if="data.barcode_svg" class="product-barcode" v-html="data.barcode_svg"></div><p v-else class="form-error">{{ data.barcode_error }}</p></section>
+    <section v-else-if="data" class="product-label-preview"><strong>{{ data.product.name }}</strong><div class="product-label-meta">{{ [data.product.code, data.product.category, data.product.package].filter(Boolean).join(' · ') }}</div><div v-if="data.barcode_svg" class="product-barcode" v-html="data.barcode_svg"></div><p v-else-if="data.barcode_error" class="form-error">{{ data.barcode_error }}</p></section>
   </main>
 </template>
 

@@ -16,7 +16,7 @@ class CatalogOptionPermissionTest extends TestCase
     public function test_registered_branch_options_kind_is_supported(): void
     {
         $repository = $this->createMock(CatalogRepository::class);
-        $repository->expects(self::once())->method('options')->with('branches', false, false)->willReturn([
+        $repository->expects(self::once())->method('options')->with('branches', false)->willReturn([
             'branches' => collect([(object) ['id' => 2, 'name' => 'Erebuni']]),
         ]);
 

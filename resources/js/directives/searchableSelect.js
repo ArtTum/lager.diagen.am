@@ -1,9 +1,10 @@
+import { matchesSearch, searchTerms } from '../searchText.js';
+
 // Keep the native select as the source of truth for Vue, form validation and events.
 const bindings = new WeakMap();
 let activeMenu = null;
 let nextMenuId = 0;
 
-const normalize = (value) => String(value ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase();
 const isOptionDisabled = (option) => option.disabled || (option.parentElement?.tagName === 'OPTGROUP' && option.parentElement.disabled);
 
 function labelFor(select) {
@@ -136,9 +137,9 @@ function openMenu(select, initialQuery = '') {
         if (closed) return;
         if (select.disabled || !select.isConnected) return close(false);
         const previousOption = matches[activeIndex]?.option;
-        const terms = normalize(search.value).trim().split(/\s+/).filter(Boolean);
+        const terms = searchTerms(search.value);
         matches = Array.from(select.options, (option, index) => ({ option, index, label: option.label }))
-            .filter((entry) => terms.every((term) => normalize(entry.label).includes(term)));
+            .filter((entry) => matchesSearch(entry.label, terms));
         list.replaceChildren();
         rows = [];
         for (const entry of matches) {

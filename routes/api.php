@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\InventoryController;
 use App\Http\Controllers\Api\MovementController;
 use App\Http\Controllers\Api\NotificationController;
 use App\Http\Controllers\Api\PageDataController;
+use App\Http\Controllers\Api\ProductDeletionController;
 use App\Http\Controllers\Api\ProductLabelController;
 use App\Http\Controllers\Api\ProductTraceController;
 use App\Http\Controllers\Api\PurchaseController;
@@ -64,16 +65,25 @@ Route::middleware(['auth:sanctum', 'active.user'])->group(function (): void {
     Route::get('/catalog/requests/options', [CatalogController::class, 'options'])->defaults('kind', 'requests')->middleware('permission:requests.view');
     Route::get('/purchasing/purchases/options', [PurchaseController::class, 'options'])->defaults('kind', 'purchases')->middleware('permission:purchases.view');
     Route::get('/purchasing/receipts/options', [PurchaseController::class, 'options'])->defaults('kind', 'receipts')->middleware('permission:receipts.view');
+    Route::get('/purchasing/receipts/{order}/lots', [PurchaseController::class, 'receiptLots'])
+        ->whereNumber('order')->middleware(['permission:receipts.view', 'permission:receipts.create']);
     Route::post('/purchases', [PurchaseController::class, 'store'])->middleware('permission:purchases.create');
+    Route::get('/purchases/{order}', [PurchaseController::class, 'edit'])->whereNumber('order')->middleware(['permission:purchases.view', 'permission:purchases.edit']);
+    Route::put('/purchases/{order}', [PurchaseController::class, 'update'])->whereNumber('order')->middleware(['permission:purchases.edit', 'permission:purchases.view']);
     Route::get('/purchases/{order}/pdf', [PurchaseController::class, 'downloadPdf'])->whereNumber('order')->middleware('permission:purchases.view');
     Route::post('/purchases/{order}/approve', [PurchaseController::class, 'approve'])->middleware('permission:purchases.approve');
+    Route::post('/purchases/{order}/discard', [PurchaseController::class, 'discard'])->whereNumber('order')->middleware(['permission:purchases.edit', 'permission:purchases.view']);
+    Route::delete('/purchases/{order}', [PurchaseController::class, 'destroy'])->whereNumber('order')->middleware(['permission:purchases.delete', 'permission:purchases.view']);
     Route::post('/receipts', [PurchaseController::class, 'receive'])->middleware('permission:receipts.create');
+    Route::get('/receipts/{receipt}', [PurchaseController::class, 'receiptDetails'])->whereNumber('receipt')->middleware('permission:receipts.view');
     Route::get('/catalog/stock/options', [CatalogController::class, 'options'])->defaults('kind', 'stock')->middleware('permission:stock.view');
     Route::get('/categories', [CatalogController::class, 'categories'])->middleware('permission:products.view');
     Route::post('/categories', [CatalogController::class, 'createCategory'])->middleware('permission:products.create');
     Route::delete('/categories/{category}', [CatalogController::class, 'deleteCategory'])->middleware('permission:products.delete');
     Route::get('/products/{product}/history', [ProductTraceController::class, 'show'])->middleware('permission:products.view');
     Route::get('/products/{product}/label', [ProductLabelController::class, 'show'])->middleware('permission:products.view');
+    Route::delete('/catalog/products/{product}/permanent', ProductDeletionController::class)
+        ->whereNumber('product')->middleware('permission:products.delete');
     Route::get('/stock/matrix', [StockController::class, 'matrix'])->middleware('permission:stock.view');
     Route::get('/stock/matrix/export', [StockController::class, 'exportMatrix'])->middleware('permission:stock.export');
     Route::get('/stock/lots', [StockController::class, 'lots'])->middleware('permission:stock.view');
@@ -85,6 +95,7 @@ Route::middleware(['auth:sanctum', 'active.user'])->group(function (): void {
     Route::get('/inventory/{session}/act/pdf', [InventoryController::class, 'downloadActPdf'])->middleware('permission:inventory.view');
     Route::get('/inventory/{session}/act', [InventoryController::class, 'act'])->middleware('permission:inventory.view');
     Route::post('/inventory', [InventoryController::class, 'store'])->middleware('permission:inventory.create');
+    Route::delete('/inventory/{session}', [InventoryController::class, 'discard'])->whereNumber('session')->middleware(['permission:inventory.create', 'permission:inventory.view']);
     Route::put('/inventory/{session}/count', [InventoryController::class, 'count'])->middleware('permission:inventory.edit');
     Route::post('/inventory/{session}/approve', [InventoryController::class, 'approve'])->middleware('permission:inventory.approve');
     Route::get('/returns', [ReturnController::class, 'index'])->middleware('permission:returns.view');

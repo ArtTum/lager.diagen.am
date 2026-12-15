@@ -25,7 +25,7 @@ class AdjustStockRequest extends FormRequest
                 },
             ],
             'reason' => ['required', 'string', 'min:3', 'max:1000'],
-            'lot_no' => ['required_without:lot_id', 'nullable', 'string', 'max:100'],
+            'lot_no' => ['nullable', 'string', 'max:100'],
             'expires_on' => ['nullable', 'date_format:Y-m-d'],
             'unit_cost' => ['nullable', 'numeric', 'decimal:0,2', 'min:0', 'max:999999999999.99'],
             'bin_location' => ['nullable', 'string', 'max:100'],

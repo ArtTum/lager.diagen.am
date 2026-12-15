@@ -57,7 +57,7 @@ class SupplierRepository
         $receivedProducts = ReceiptItem::query()->whereHas('receipt', fn ($query) => $query->where('supplier_id', $id))->select('product_id');
         $lotProducts = StockLot::query()->where('supplier_id', $id)->select('product_id');
         $productQuery = Product::query()->leftJoin('categories as c', 'c.id', '=', 'products.category_id')
-            ->where(fn ($query) => $query->where('products.supplier_id', $id)->orWhereIn('products.id', $orderedProducts)
+            ->where(fn ($query) => $query->whereIn('products.id', $orderedProducts)
                 ->orWhereIn('products.id', $receivedProducts)->orWhereIn('products.id', $lotProducts))
             ->select('products.id', 'products.code', 'products.name', 'products.unit', 'products.active', 'c.name as category')
             ->orderBy('products.name');

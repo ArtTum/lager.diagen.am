@@ -179,7 +179,7 @@ useLiveRefresh(() => load(page.value), { isBusy: loading });
           <select v-searchable-select v-model="filters.branch_id" class="form-control"><option value="">Բոլոր պահեստները</option><option value="0">Կենտրոնական պահեստ</option><option v-for="branch in filterOptions.branches || []" :key="branch.id" :value="branch.id">{{ branch.name }}</option></select>
         </label>
         <label v-if="!['supplier_purchases', 'purchases_by_period'].includes(filters.report_type)" class="form-field">Ապրանք
-          <select v-searchable-select v-model="filters.product_id" class="form-control"><option value="">Բոլոր ապրանքները</option><option v-for="product in filterOptions.products || []" :key="product.id" :value="product.id">{{ product.code }} · {{ product.name }}</option></select>
+          <select v-searchable-select v-model="filters.product_id" class="form-control"><option value="">Բոլոր ապրանքները</option><option v-for="product in filterOptions.products || []" :key="product.id" :value="product.id">{{ product.code ? product.code + ' · ' : '' }}{{ product.name }}</option></select>
         </label>
         <label v-if="showSupplierFilter" class="form-field">Մատակարար
           <select v-searchable-select v-model="filters.supplier_id" class="form-control"><option value="">Բոլոր մատակարարները</option><option v-for="supplier in filterOptions.suppliers || []" :key="supplier.id" :value="supplier.id">{{ supplier.name }}</option></select>
